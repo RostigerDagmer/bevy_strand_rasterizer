@@ -11,8 +11,8 @@
 // - id_info
 //   - level 0: instance/geo id
 //   - level i>0: parent tile id from previous level
-// - chunk_id
-//   - optional chunk-pool pointer / chain head for batched local commit
+// - material_idx
+//   - material index copied from strand metadata during projection
 // - seg_idx
 //   - stable segment identifier
 // - packed_field bit layout:
@@ -42,7 +42,7 @@ struct FinePrepassTask {
 
 struct BinningTask {
     id_info: u32,
-    chunk_id: u32,
+    material_idx: u32,
     seg_idx: u32,
     packed_field: u32,
 };

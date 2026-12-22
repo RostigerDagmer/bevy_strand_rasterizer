@@ -1,4 +1,4 @@
-#import bevy_core_pipeline::fullscreen_vertex_shader::FullscreenVertexOutput
+import bevy_core_pipeline::fullscreen_vertex_shader::FullscreenVertexOutput;
 
 struct TileDebugParams {
     inv_norm: f32,
@@ -26,11 +26,11 @@ struct FrustumDesc {
     pad2: u32,
 }
 
-const POOL_CHUNK_SIZE: u32 = #POOL_CHUNK_SIZE;
+const POOL_CHUNK_SIZE: u32 = constants::POOL_CHUNK_SIZE;
 const CHUNK_WORD_STRIDE: u32 = 2u + POOL_CHUNK_SIZE;
-const COARSE_FINE_TILE_EXTENT: u32 = #COARSE_FINE_TILE_EXTENT;
-const COARSE_DEPTH_SLICES: u32 = #COARSE_DEPTH_SLICES;
-const COARSE_COUNT_PAGE_SIZE: u32 = #COARSE_COUNT_PAGE_SIZE;
+const COARSE_FINE_TILE_EXTENT: u32 = constants::COARSE_FINE_TILE_EXTENT;
+const COARSE_DEPTH_SLICES: u32 = constants::COARSE_DEPTH_SLICES;
+const COARSE_COUNT_PAGE_SIZE: u32 = constants::COARSE_COUNT_PAGE_SIZE;
 const MARKED_COUNT_PAGE: u32 = 0xFFFFFFFEu;
 
 struct CoarseCountPages {
@@ -38,14 +38,14 @@ struct CoarseCountPages {
     counts: array<u32>,
 }
 
-@group(0) @binding(#{FRUSTUM_TABLE}) var<storage, read> frustum_table: array<FrustumDesc>;
-@group(0) @binding(#{FROXEL_BUCKET_HEADS}) var<storage, read> froxel_bucket_heads: array<u32>;
-@group(0) @binding(#{CHUNK_POOL}) var<storage, read> chunk_pool_words: array<u32>;
-@group(0) @binding(#{COARSE_COUNT_PAGE_TABLE}) var<storage, read> coarse_count_page_table: array<u32>;
-@group(0) @binding(#{COARSE_COUNT_PAGES}) var<storage, read> coarse_count_pages: CoarseCountPages;
-@group(0) @binding(#{PARAMS}) var<uniform> params: TileDebugParams;
-@group(0) @binding(#{INPUT_TEXTURE}) var input_texture: texture_2d<f32>;
-@group(0) @binding(#{INPUT_SAMPLER}) var input_sampler: sampler;
+@group(0) @binding(constants::FRUSTUM_TABLE) var<storage, read> frustum_table: array<FrustumDesc>;
+@group(0) @binding(constants::FROXEL_BUCKET_HEADS) var<storage, read> froxel_bucket_heads: array<u32>;
+@group(0) @binding(constants::CHUNK_POOL) var<storage, read> chunk_pool_words: array<u32>;
+@group(0) @binding(constants::COARSE_COUNT_PAGE_TABLE) var<storage, read> coarse_count_page_table: array<u32>;
+@group(0) @binding(constants::COARSE_COUNT_PAGES) var<storage, read> coarse_count_pages: CoarseCountPages;
+@group(0) @binding(constants::PARAMS) var<uniform> params: TileDebugParams;
+@group(0) @binding(constants::INPUT_TEXTURE) var input_texture: texture_2d<f32>;
+@group(0) @binding(constants::INPUT_SAMPLER) var input_sampler: sampler;
 
 fn heatmap_precise(value: f32) -> vec3<f32> {
     let v = clamp(value, 0.0, 1.0);

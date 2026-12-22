@@ -1,6 +1,7 @@
 use bevy::{
-    math::{Mat4, Vec3, bounding::Aabb3d},
+    math::{Mat4, Vec3},
     render::render_resource::ShaderType,
+    shape::Aabb3d,
 };
 use bytemuck::{Pod, Zeroable};
 
@@ -80,8 +81,8 @@ pub struct StrandInstance {
     pub meta_id: u32,
     pub geo_id: u32,
     pub material_id: u32,
-    pub pad0: u32,
-    pub pad1: u32,
+    pub min_radius_pixels: f32,
+    pub max_radius_pixels: f32,
     pub pad2: u32,
     pub world_from_local: Mat4,
     pub local_from_world: Mat4,
@@ -95,8 +96,8 @@ impl Default for StrandInstance {
             meta_id: u32::MAX,
             geo_id: u32::MAX,
             material_id: 0,
-            pad0: 0,
-            pad1: 0,
+            min_radius_pixels: 0.0,
+            max_radius_pixels: 0.0,
             pad2: 0,
             world_from_local: Mat4::IDENTITY,
             local_from_world: Mat4::IDENTITY,
@@ -115,7 +116,7 @@ pub struct FinePrepassTask {
 #[repr(C)]
 pub struct BinningTask {
     pub id_info: u32,
-    pub chunk_id: u32,
+    pub material_idx: u32,
     pub seg_idx: u32,
     // bit idx[0]: flag = 0 if view 1 if light.
     // bit ids[1:2]: light type if idx[0] is 1. (point = 0, spot = 1, directional = 2)

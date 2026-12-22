@@ -122,7 +122,7 @@ impl FromWorld for TileDebugPipeline {
         let shader = world
             .resource::<AssetServer>()
             .load(crate::plugin::embedded_shader_path(
-                "strand_tile_debug.wgsl",
+                "strand_tile_debug.wesl",
             ));
 
         let pipeline_cache = world.resource::<PipelineCache>();
@@ -131,6 +131,7 @@ impl FromWorld for TileDebugPipeline {
             layout: vec![layout_descriptor],
             vertex: fullscreen_shader.to_vertex_state(),
             fragment: Some(FragmentState {
+                constants: Default::default(),
                 shader,
                 shader_defs: layouts::tile_debug::shader_defs(),
                 entry_point: Some("fragment".into()),

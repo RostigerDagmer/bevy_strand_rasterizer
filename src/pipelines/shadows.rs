@@ -19,10 +19,7 @@ use bevy::{
     },
     shader::ShaderDefVal,
 };
-use bevy_gpu_paging_allocator::{
-    BindGroupBuilder, GpuPagingAllocator, PAGING_BUFFER_GROUP, PAGING_TABLE_GROUP,
-    compose_pipeline_layout,
-};
+use bevy_gpu_paging_allocator::{PAGING_BUFFER_GROUP, PAGING_TABLE_GROUP, compose_pipeline_layout};
 use bevy_vsms::allocator::{VirtualSurfacePool, VirtualSurfaceRuntime};
 use std::collections::HashMap;
 
@@ -298,13 +295,13 @@ pub struct ShadowStampParams {
 
 pub fn update_strand_shadow_pipeline(
     mut pipeline: ResMut<StrandShadowPipeline>,
-    allocator: Res<GpuPagingAllocator>,
+    allocator: Res<crate::StrandBindings>,
     invocation_dims: Res<ComputeInvocationDims>,
     vsms_runtime: Res<VirtualSurfaceRuntime>,
     shader_loader: Res<AssetServer>,
     pipeline_cache: Res<PipelineCache>,
 ) {
-    let current_state = allocator.bindgroups_epoch;
+    let current_state = allocator.layout_epoch;
     let workgroup_size = invocation_dims.threads_per_workgroup.max(1);
     let Some(opacity_storage_binding) = vsms_runtime
         .pool_storage_bindings
@@ -335,20 +332,9 @@ pub fn update_strand_shadow_pipeline(
         return;
     }
 
-    if allocator.buffer_bind_group_layout.is_none()
-        || allocator.pagetable_bind_group_layout.is_none()
-    {
+    let Some((buffer_layout, table_layout)) = allocator.layouts() else {
         return;
-    }
-    let allocator_layout_entries = allocator.layout_entries();
-    let buffer_layout = BindGroupLayoutDescriptor::new(
-        "gpu_paging_allocator_buffer_layout",
-        &allocator_layout_entries.pools,
-    );
-    let table_layout = BindGroupLayoutDescriptor::new(
-        "gpu_paging_allocator_table_layout",
-        &allocator_layout_entries.page_tables,
-    );
+    };
     let opacity_storage_layout = opacity_storage_binding.layout_descriptor.clone();
     let depth_storage_layout = depth_storage_binding.layout_descriptor.clone();
     let depth_sample_layout = depth_sample_binding.layout_descriptor.clone();
@@ -424,10 +410,10 @@ pub fn update_strand_shadow_pipeline(
     };
 
     let rasterize_shader = shader_loader.load(crate::plugin::embedded_shader_path(
-        "strand_rasterizer.wgsl",
+        "strand_rasterizer.wesl",
     ));
     let stamp_shader = shader_loader.load(crate::plugin::embedded_shader_path(
-        "shadow_dom_stampback.wgsl",
+        "shadow_dom_stampback.wesl",
     ));
     let stamp_shader_defs = [
         layouts::shadow_stampback::shader_defs(),
@@ -439,6 +425,7 @@ pub fn update_strand_shadow_pipeline(
     .concat();
     pipeline.shadow_pipeline = Some(pipeline_cache.queue_compute_pipeline(
         ComputePipelineDescriptor {
+            constants: Default::default(),
             label: Some("strand_shadow_rasterize_pipeline".into()),
             layout,
             shader: rasterize_shader,
@@ -454,12 +441,14 @@ pub fn update_strand_shadow_pipeline(
             label: Some("strand_shadow_stampback_pipeline".into()),
             layout: vec![stamp_layout, depth_sample_layout, vsms_table_layout.clone()],
             vertex: VertexState {
+                constants: Default::default(),
                 shader: stamp_shader.clone(),
                 shader_defs: stamp_shader_defs.clone(),
                 entry_point: Some("vertex".into()),
                 buffers: vec![],
             },
             fragment: Some(FragmentState {
+                constants: Default::default(),
                 shader: stamp_shader,
                 shader_defs: stamp_shader_defs,
                 entry_point: Some("fragment".into()),
@@ -636,6 +625,12 @@ pub fn run_shadow_stampback_pass(
         return;
     };
 
+    let diagnostics = render_context.diagnostic_recorder();
+    let diagnostics = diagnostics.as_deref();
+    let span = diagnostics.time_span(
+        render_context.command_encoder(),
+        "strand_shadow_rasterizer/stampback",
+    );
     let mut pass = render_context.begin_tracked_render_pass(RenderPassDescriptor {
         label: Some("Strand Shadow Stampback"),
         color_attachments: &[],
@@ -668,13 +663,15 @@ pub fn run_shadow_stampback_pass(
         &[],
     );
     pass.draw(0..3, 0..1);
+    drop(pass);
+    span.end(render_context.command_encoder());
 }
 
 pub fn run_shadow_pass(
     render_context: &mut RenderContext,
     pipeline_cache: &PipelineCache,
     pipeline: &StrandShadowPipeline,
-    allocator: &GpuPagingAllocator,
+    allocator: &crate::StrandBindings,
     opacity_storage_bind_group: &BindGroup,
     depth_storage_bind_group: &BindGroup,
     opacity_table_bind_group: &BindGroup,

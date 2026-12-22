@@ -1,3 +1,4 @@
+use crate::StrandBindings;
 use bevy::{
     ecs::world::World,
     log::*,
@@ -12,7 +13,6 @@ use bevy::{
         view::{ExtractedView, ViewUniformOffset, ViewUniforms},
     },
 };
-use bevy_gpu_paging_allocator::GpuPagingAllocator;
 use bevy_vsms::{allocator::VirtualSurfaceRuntime, api::VirtualSurfaceKind};
 
 use crate::pipelines::{
@@ -38,7 +38,7 @@ pub fn strand_shadow_rasterizer_pass(
     let view_entity = view.entity();
     let pipeline_cache = world.resource::<PipelineCache>();
     let render_device = world.resource::<RenderDevice>();
-    let allocator = world.resource::<GpuPagingAllocator>();
+    let allocator = world.resource::<StrandBindings>();
     let vsms_runtime = world.resource::<VirtualSurfaceRuntime>();
     let raster_resources = world.resource::<StrandRasterizerResources>();
     if raster_resources.strand_count.is_none() {
@@ -215,7 +215,10 @@ pub fn strand_shadow_rasterizer_pass(
             depth_sample_bind_group,
             &depth_table_bind_group,
             &stamp_bind_group,
-            &shadow_view.depth_attachment.view,
+            shadow_view
+                .depth_attachment
+                .depth_stencil_views
+                .attachment_view(),
         );
     }
 }

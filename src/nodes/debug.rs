@@ -2,6 +2,7 @@ use bevy::{
     ecs::world::World,
     prelude::Entity,
     render::{
+        diagnostic::RecordDiagnostics,
         render_resource::PipelineCache,
         renderer::{RenderContext, ViewQuery},
         view::ViewTarget,
@@ -124,6 +125,12 @@ pub fn tile_debug_pass(world: &World, view: ViewQuery<Entity>, mut render_contex
         ],
     );
 
+    let diagnostics = render_context.diagnostic_recorder();
+    let diagnostics = diagnostics.as_deref();
+    let span = diagnostics.time_span(
+        render_context.command_encoder(),
+        "strand_rasterizer/tile_debug",
+    );
     let mut render_pass = render_context.begin_tracked_render_pass(RenderPassDescriptor {
         label: Some("tile_debug_pass"),
         color_attachments: &[Some(RenderPassColorAttachment {
@@ -144,4 +151,6 @@ pub fn tile_debug_pass(world: &World, view: ViewQuery<Entity>, mut render_contex
     render_pass.set_render_pipeline(pipeline);
     render_pass.set_bind_group(0, &bind_group, &[]);
     render_pass.draw(0..3, 0..1);
+    drop(render_pass);
+    span.end(render_context.command_encoder());
 }

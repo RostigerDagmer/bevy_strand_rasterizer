@@ -1,7 +1,7 @@
-#import bevy_render::view::View
-#import bevy_pbr::mesh_view_types as types
+import bevy_render::view::View;
+import bevy_pbr::render::mesh_view_types as types;
 
-#import "embedded://strand_software_rasterizer/shaders/common.wgsl"::{
+import strand_software_rasterizer::shaders::common::{
     is_valid_ptr,
     world_to_screen_raw,
     canonical_min_mask,
@@ -9,9 +9,9 @@
     hash_to_unit_float,
     l_and,
     normalize_depth01,
-}
+};
 
-#import "embedded://strand_software_rasterizer/shaders/types.wgsl"::{
+import strand_software_rasterizer::shaders::types::{
     Aabb,
     DevicePtr,
     Vertices,
@@ -22,9 +22,9 @@
     StrandInstance,
     FroxelConfig,
     PushConstants,
-}
+};
 
-#import "embedded://strand_software_rasterizer/shaders/task_contract.wgsl"::{
+import strand_software_rasterizer::shaders::task_contract::{
     FinePrepassTask,
     BinningTask,
     ProjectedSegment,
@@ -34,34 +34,35 @@
     FinePageMeta,
     pack_binning_field,
     unpack_binning_frustum,
-}
+};
 
-#import bevy_vsms::virtual_surface_types::{
+import bevy_vsms::shaders::virtual_surface_types::{
     VirtualSurfaceRequestMetaRow,
     vsms_request_local_tile_index,
-}
+};
 
-#import "embedded://strand_software_rasterizer/shaders/queues.wgsl"::{
+import strand_software_rasterizer::shaders::queues::{
     FinePrepassQueue,
     BinningQueue,
     ShadingQueue,
-}
+};
+enable wgpu_binding_array;
 
-const WORKGROUP_SIZE: u32 = #WORKGROUP_SIZE;
-const SHADING_WORKGROUP_SIZE: u32 = #SHADING_WORKGROUP_SIZE;
-const FINE_WORKGROUP_SIZE: u32 = #FINE_WORKGROUP_SIZE;
-const SCAN_SUBGROUP_THREADS: u32 = #NUMBER_OF_THREADS_PER_SUBGROUP;
+const WORKGROUP_SIZE: u32 = constants::WORKGROUP_SIZE;
+const SHADING_WORKGROUP_SIZE: u32 = constants::SHADING_WORKGROUP_SIZE;
+const FINE_WORKGROUP_SIZE: u32 = constants::FINE_WORKGROUP_SIZE;
+const SCAN_SUBGROUP_THREADS: u32 = constants::NUMBER_OF_THREADS_PER_SUBGROUP;
 const PAGE_SCAN_SUBGROUPS: u32 = COARSE_COUNT_PAGE_SIZE / SCAN_SUBGROUP_THREADS;
-const SIZEOF_METADATA: u32 = #SIZEOF_METADATA;
-const SIZEOF_GEO: u32 = #SIZEOF_GEO;
-const POOL_CHUNK_SIZE: u32 = #POOL_CHUNK_SIZE;
-const POOL_NUM_HEADS: u32 = #POOL_NUM_HEADS;
-const COARSE_FINE_TILE_EXTENT: u32 = #COARSE_FINE_TILE_EXTENT;
-const COARSE_DEPTH_SLICES: u32 = #COARSE_DEPTH_SLICES;
-const COARSE_MAX_SLICES_PER_ASSET_INTERVAL: u32 = #COARSE_MAX_SLICES_PER_ASSET_INTERVAL;
-const COARSE_COUNT_PAGE_SIZE: u32 = #COARSE_COUNT_PAGE_SIZE;
-const DOM_PAGE_XY: u32 = #DOM_PAGE_XY;
-const DOM_PREFETCH_PAGE_BORDER: u32 = #DOM_PREFETCH_PAGE_BORDER;
+const SIZEOF_METADATA: u32 = constants::SIZEOF_METADATA;
+const SIZEOF_GEO: u32 = constants::SIZEOF_GEO;
+const POOL_CHUNK_SIZE: u32 = constants::POOL_CHUNK_SIZE;
+const POOL_NUM_HEADS: u32 = constants::POOL_NUM_HEADS;
+const COARSE_FINE_TILE_EXTENT: u32 = constants::COARSE_FINE_TILE_EXTENT;
+const COARSE_DEPTH_SLICES: u32 = constants::COARSE_DEPTH_SLICES;
+const COARSE_MAX_SLICES_PER_ASSET_INTERVAL: u32 = constants::COARSE_MAX_SLICES_PER_ASSET_INTERVAL;
+const COARSE_COUNT_PAGE_SIZE: u32 = constants::COARSE_COUNT_PAGE_SIZE;
+const DOM_PAGE_XY: u32 = constants::DOM_PAGE_XY;
+const DOM_PREFETCH_PAGE_BORDER: u32 = constants::DOM_PREFETCH_PAGE_BORDER;
 const DEPTH_QUANT_MAX: u32 = 16777215u;
 const MAX_DISPATCH_WORKGROUPS_PER_DIMENSION: u32 = 65535u;
 const CHUNK_WORD_STRIDE: u32 = 2u + POOL_CHUNK_SIZE;
@@ -72,7 +73,7 @@ const DEBUG_DISABLE_DEPTH_WARP_LUT: bool = false;
 const TELEMETRY_HISTOGRAM_BINS: u32 = 32u;
 const TELEMETRY_HISTOGRAM_OFFSET: u32 = 8u;
 const TELEMETRY_PAGE_COUNTS_OFFSET: u32 = TELEMETRY_HISTOGRAM_OFFSET + TELEMETRY_HISTOGRAM_BINS;
-const FRUSTUM_TELEMETRY_STRIDE: u32 = 11u;
+const FRUSTUM_TELEMETRY_STRIDE: u32 = 13u;
 const FRUSTUM_TELEMETRY_VISIBLE_INSTANCES: u32 = 0u;
 const FRUSTUM_TELEMETRY_VISIBLE_STRANDS: u32 = 1u;
 const FRUSTUM_TELEMETRY_RETAINED_STRANDS: u32 = 2u;
@@ -84,6 +85,8 @@ const FRUSTUM_TELEMETRY_RASTER_RUNS: u32 = 7u;
 const FRUSTUM_TELEMETRY_RASTER_LOAD: u32 = 8u;
 const FRUSTUM_TELEMETRY_MAX_PAGE_CANDIDATES: u32 = 9u;
 const FRUSTUM_TELEMETRY_MAX_RASTER_LOAD: u32 = 10u;
+const FRUSTUM_TELEMETRY_XY_TILE_BOUND: u32 = 11u;
+const FRUSTUM_TELEMETRY_NONEMPTY_CELLS: u32 = 12u;
 
 var<workgroup> page_scan_values: array<u32, COARSE_COUNT_PAGE_SIZE>;
 var<workgroup> page_scan_counts: array<u32, COARSE_COUNT_PAGE_SIZE>;
@@ -167,6 +170,21 @@ struct ClippedSegment {
     p1: vec3<f32>,
 }
 
+// These two views of the same binding are used by disjoint entry points.
+// During binning, the unused head counts tile owners. The tail stays zero
+// until emit_raster_work overwrites the scratch records with RasterWorkItems.
+struct TileOwner {
+    task_idx: u32,
+    table_idx: u32,
+    cell_idx: u32,
+}
+
+struct TileOwners {
+    count: atomic<u32>,
+    reserved_tail: u32,
+    items: array<TileOwner>,
+}
+
 struct RasterWorkQueue {
     head: atomic<u32>,
     tail: atomic<u32>,
@@ -198,66 +216,66 @@ struct BroadInstanceMeta {
 }
 
 // TODO: adjust allocator api so we can actually bind this as read only where no writes are required.
-@group(#{BIND_ARRAYS}) @binding(#{VERTICES}) var<storage, read_write> vertices: binding_array<Vertices>;
-@group(#{BIND_ARRAYS}) @binding(#{INDICES}) var<storage, read_write> indices: binding_array<Indices>;
-@group(#{BIND_ARRAYS}) @binding(#{STRAND_METADATA}) var<storage, read_write> strand_metadata: binding_array<Meta>;
-@group(#{BIND_ARRAYS}) @binding(#{STRAND_GEOS}) var<storage, read_write> geos: binding_array<Geos>;
+@group(constants::BIND_ARRAYS) @binding(constants::VERTICES) var<storage, read_write> vertices: binding_array<Vertices>;
+@group(constants::BIND_ARRAYS) @binding(constants::INDICES) var<storage, read_write> indices: binding_array<Indices>;
+@group(constants::BIND_ARRAYS) @binding(constants::STRAND_METADATA) var<storage, read_write> strand_metadata: binding_array<Meta>;
+@group(constants::BIND_ARRAYS) @binding(constants::STRAND_GEOS) var<storage, read_write> geos: binding_array<Geos>;
 
-@group(#{PAGE_TABLES}) @binding(#{VERTICES}) var<storage, read_write> t_vertices: array<DevicePtr>;
-@group(#{PAGE_TABLES}) @binding(#{INDICES}) var<storage, read_write> t_indices: array<DevicePtr>;
-@group(#{PAGE_TABLES}) @binding(#{STRAND_METADATA}) var<storage, read_write> t_strand_metadata: array<DevicePtr>;
-@group(#{PAGE_TABLES}) @binding(#{STRAND_GEOS}) var<storage, read_write> t_geos: array<DevicePtr>;
+@group(constants::PAGE_TABLES) @binding(constants::VERTICES) var<storage, read_write> t_vertices: array<DevicePtr>;
+@group(constants::PAGE_TABLES) @binding(constants::INDICES) var<storage, read_write> t_indices: array<DevicePtr>;
+@group(constants::PAGE_TABLES) @binding(constants::STRAND_METADATA) var<storage, read_write> t_strand_metadata: array<DevicePtr>;
+@group(constants::PAGE_TABLES) @binding(constants::STRAND_GEOS) var<storage, read_write> t_geos: array<DevicePtr>;
 
-@group(#{PREPASS_GROUP}) @binding(#{VIEW_UNIFORM}) var<uniform> view: View;
-@group(#{PREPASS_GROUP}) @binding(#{LIGHT_UNIFORM}) var<uniform> lights: types::Lights;
-@group(#{PREPASS_GROUP}) @binding(#{CLUSTER_INDICES}) var<storage, read> clusterable_object_index_lists: types::ClusterableObjectIndexLists;
-@group(#{PREPASS_GROUP}) @binding(#{CLUSTERABLE_OBJECTS}) var<storage, read> clusterable_objects: types::ClusteredLights;
-@group(#{PREPASS_GROUP}) @binding(#{CLUSTER_OFFSETS_AND_COUNTS}) var<storage, read> cluster_offsets_and_counts: types::ClusterOffsetsAndCounts;
-@group(#{PREPASS_GROUP}) @binding(#{PREPASS_QUEUE}) var<storage, read_write> fine_phase_queue: FinePrepassQueue;
-@group(#{PREPASS_GROUP}) @binding(#{BINNING_QUEUE}) var<storage, read_write> binning_queue: BinningQueue;
-@group(#{PREPASS_GROUP}) @binding(#{SHADING_QUEUE}) var<storage, read_write> shading_queue: ShadingQueue;
-@group(#{PREPASS_GROUP}) @binding(#{VISIBLE_FLAGS}) var<storage, read_write> visible_flags: array<u32>;
-@group(#{PREPASS_GROUP}) @binding(#{VISIBLE_GEO}) var<storage, read_write> visible_geos: array<u32>;
-@group(#{PREPASS_GROUP}) @binding(#{GEO_PREFIX}) var<storage, read_write> geo_prefix: array<u32>;
-@group(#{INDIRECT_ARGS_GROUP}) @binding(#{INDIRECT_ARGS}) var<storage, read_write> dispatch_args: array<u32, 3u>;
-@group(#{PREPASS_GROUP}) @binding(#{FRUSTUM_TABLE}) var<storage, read> frustum_table: array<FrustumDesc>;
-@group(#{PREPASS_GROUP}) @binding(#{FROXEL_BUCKET_HEADS}) var<storage, read_write> froxel_bucket_heads: array<atomic<u32>>;
-@group(#{PREPASS_GROUP}) @binding(#{CHUNK_POOL}) var<storage, read_write> chunk_pool_words: array<u32>;
-@group(#{PREPASS_GROUP}) @binding(#{FREE_HEADS}) var<storage, read_write> free_heads: array<atomic<u32>>;
-@group(#{PREPASS_GROUP}) @binding(#{RASTER_WORK_QUEUE}) var<storage, read_write> raster_work_queue: RasterWorkQueue;
-@group(#{PREPASS_GROUP}) @binding(#{CAMERA_RASTER_TILE_RUN_QUEUE}) var<storage, read_write> camera_raster_tile_run_queue: RasterTileRunQueue;
-@group(#{PREPASS_GROUP}) @binding(#{CAMERA_RASTER_TILE_RUN_DISPATCH_ARGS}) var<storage, read_write> camera_raster_tile_run_dispatch_args: array<u32>;
-@group(#{PREPASS_GROUP}) @binding(#{SHADOW_RASTER_TILE_RUN_QUEUE}) var<storage, read_write> shadow_raster_tile_run_queue: RasterTileRunQueue;
-@group(#{PREPASS_GROUP}) @binding(#{SHADOW_RASTER_TILE_RUN_DISPATCH_ARGS}) var<storage, read_write> shadow_raster_tile_run_dispatch_args: array<u32>;
-@group(#{PREPASS_GROUP}) @binding(#{COARSE_DEPTH_LUT}) var<storage, read_write> coarse_depth_lut: array<CoarseDepthLutEntry>;
-@group(#{PREPASS_GROUP}) @binding(#{COARSE_RANGE_QUEUE}) var<storage, read_write> coarse_range_queue: CoarseAssetRangeQueue;
-@group(#{PREPASS_GROUP}) @binding(#{COARSE_INTERVAL_HEADS}) var<storage, read_write> coarse_interval_heads: array<atomic<u32>>;
-@group(#{PREPASS_GROUP}) @binding(#{COARSE_INTERVAL_REFS}) var<storage, read_write> coarse_interval_refs: CoarseIntervalRefPool;
-@group(#{PREPASS_GROUP}) @binding(#{COARSE_RANGE_LOOKUP}) var<storage, read_write> coarse_range_lookup: array<u32>;
-@group(#{PREPASS_GROUP}) @binding(#{COARSE_COUNT_PAGE_TABLE}) var<storage, read_write> coarse_count_page_table: array<atomic<u32>>;
-@group(#{PREPASS_GROUP}) @binding(#{COARSE_COUNT_PAGES}) var<storage, read_write> coarse_count_pages: CoarseCountPages;
-@group(#{PREPASS_GROUP}) @binding(#{STRAND_INSTANCES}) var<storage, read> strand_instances: array<StrandInstance>;
-@group(#{PREPASS_GROUP}) @binding(#{FINE_PAGE_META}) var<storage, read_write> fine_page_meta: array<FinePageMeta>;
-@group(#{PREPASS_GROUP}) @binding(#{FINE_CELL_OFFSETS}) var<storage, read_write> fine_cell_offsets: array<u32>;
-@group(#{PREPASS_GROUP}) @binding(#{FINE_CELL_WRITE_CURSORS}) var<storage, read_write> fine_cell_write_cursors: array<atomic<u32>>;
-@group(#{PREPASS_GROUP}) @binding(#{FINE_SEG_REFS}) var<storage, read_write> fine_seg_refs: FineSegRefBuffer;
-@group(#{PREPASS_GROUP}) @binding(#{VSMS_REQUEST_META}) var<storage, read> vsms_request_meta: array<VirtualSurfaceRequestMetaRow>;
-@group(#{PREPASS_GROUP}) @binding(#{VSMS_REQUEST_BITS}) var<storage, read_write> vsms_request_bits: array<atomic<u32>>;
-@group(#{PREPASS_GROUP}) @binding(#{SHADOW_DOM_SURFACE_IDS}) var<storage, read> shadow_dom_surface_ids: array<vec2<u32>>;
-@group(#{PREPASS_GROUP}) @binding(#{BROAD_INSTANCE_META}) var<storage, read_write> broad_instance_meta: array<BroadInstanceMeta>;
-@group(#{PREPASS_GROUP}) @binding(#{OPAQUE_FINE_DEPTH_TILES}) var<storage, read> opaque_fine_depth_tiles: array<vec2<u32>>;
-@group(#{PREPASS_GROUP}) @binding(#{TELEMETRY}) var<storage, read_write> prepass_telemetry: array<atomic<u32>>;
-@group(#{PREPASS_GROUP}) @binding(#{PROJECTED_SEGMENTS}) var<storage, read_write> projected_segments: array<ProjectedSegment>;
-@group(#{PREPASS_GROUP}) @binding(#{PAGE_CANDIDATE_COUNTS}) var<storage, read_write> page_candidate_counts: array<atomic<u32>>;
-@group(#{PREPASS_GROUP}) @binding(#{PAGE_CANDIDATE_OFFSETS}) var<storage, read_write> page_candidate_offsets: array<u32>;
-@group(#{PREPASS_GROUP}) @binding(#{PAGE_CANDIDATE_CURSORS}) var<storage, read_write> page_candidate_cursors: array<atomic<u32>>;
-@group(#{PREPASS_GROUP}) @binding(#{PAGE_CANDIDATES}) var<storage, read_write> page_candidates: array<u32>;
-@group(#{PREPASS_GROUP}) @binding(#{VIRTUAL_PAGE_CANDIDATE_COUNTS}) var<storage, read_write> virtual_page_candidate_counts: array<atomic<u32>>;
-@group(#{PREPASS_GROUP}) @binding(#{FRUSTUM_INSTANCE_KEEP_PROBABILITIES}) var<storage, read_write> frustum_instance_keep_probabilities: array<f32>;
-@group(#{PREPASS_GROUP}) @binding(#{ACTIVE_FINE_TILE_QUEUE}) var<storage, read_write> active_fine_tile_queue: ActiveFineTileQueue;
-@group(#{PREPASS_GROUP}) @binding(#{ACTIVE_FINE_TILE_FLAGS}) var<storage, read_write> active_fine_tile_flags: array<atomic<u32>>;
-@group(#{PREPASS_GROUP}) @binding(#{ACTIVE_FINE_TILE_BLOCK_COUNTS}) var<storage, read_write> active_fine_tile_block_counts: array<atomic<u32>>;
-@group(#{PREPASS_GROUP}) @binding(#{ACTIVE_FINE_TILE_BLOCK_OFFSETS}) var<storage, read_write> active_fine_tile_block_offsets: array<u32>;
+@group(constants::PREPASS_GROUP) @binding(constants::VIEW_UNIFORM) var<uniform> view: View;
+@group(constants::PREPASS_GROUP) @binding(constants::LIGHT_UNIFORM) var<uniform> lights: types::Lights;
+@group(constants::PREPASS_GROUP) @binding(constants::CLUSTER_INDICES) var<storage, read> clusterable_object_index_lists: types::ClusterableObjectIndexLists;
+@group(constants::PREPASS_GROUP) @binding(constants::CLUSTERABLE_OBJECTS) var<storage, read> clusterable_objects: types::ClusteredLights;
+@group(constants::PREPASS_GROUP) @binding(constants::CLUSTER_OFFSETS_AND_COUNTS) var<storage, read> cluster_offsets_and_counts: types::ClusterOffsetsAndCounts;
+@group(constants::PREPASS_GROUP) @binding(constants::PREPASS_QUEUE) var<storage, read_write> fine_phase_queue: FinePrepassQueue;
+@group(constants::PREPASS_GROUP) @binding(constants::BINNING_QUEUE) var<storage, read_write> binning_queue: BinningQueue;
+@group(constants::PREPASS_GROUP) @binding(constants::SHADING_QUEUE) var<storage, read_write> shading_queue: ShadingQueue;
+@group(constants::PREPASS_GROUP) @binding(constants::VISIBLE_FLAGS) var<storage, read_write> visible_flags: array<u32>;
+@group(constants::PREPASS_GROUP) @binding(constants::VISIBLE_GEO) var<storage, read_write> visible_geos: array<u32>;
+@group(constants::PREPASS_GROUP) @binding(constants::GEO_PREFIX) var<storage, read_write> geo_prefix: array<u32>;
+@group(constants::INDIRECT_ARGS_GROUP) @binding(constants::INDIRECT_ARGS) var<storage, read_write> dispatch_args: array<u32, 3u>;
+@group(constants::PREPASS_GROUP) @binding(constants::FRUSTUM_TABLE) var<storage, read> frustum_table: array<FrustumDesc>;
+@group(constants::PREPASS_GROUP) @binding(constants::FROXEL_BUCKET_HEADS) var<storage, read_write> froxel_bucket_heads: array<atomic<u32>>;
+@group(constants::PREPASS_GROUP) @binding(constants::CHUNK_POOL) var<storage, read_write> chunk_pool_words: array<u32>;
+@group(constants::PREPASS_GROUP) @binding(constants::FREE_HEADS) var<storage, read_write> free_heads: array<atomic<u32>>;
+@group(constants::PREPASS_GROUP) @binding(constants::RASTER_WORK_QUEUE) var<storage, read_write> owners: TileOwners;
+@group(constants::PREPASS_GROUP) @binding(constants::RASTER_WORK_QUEUE) var<storage, read_write> raster_work_queue: RasterWorkQueue;
+@group(constants::PREPASS_GROUP) @binding(constants::CAMERA_RASTER_TILE_RUN_QUEUE) var<storage, read_write> camera_raster_tile_run_queue: RasterTileRunQueue;
+@group(constants::PREPASS_GROUP) @binding(constants::CAMERA_RASTER_TILE_RUN_DISPATCH_ARGS) var<storage, read_write> camera_raster_tile_run_dispatch_args: array<u32>;
+@group(constants::PREPASS_GROUP) @binding(constants::SHADOW_RASTER_TILE_RUN_QUEUE) var<storage, read_write> shadow_raster_tile_run_queue: RasterTileRunQueue;
+@group(constants::PREPASS_GROUP) @binding(constants::SHADOW_RASTER_TILE_RUN_DISPATCH_ARGS) var<storage, read_write> shadow_raster_tile_run_dispatch_args: array<u32>;
+@group(constants::PREPASS_GROUP) @binding(constants::COARSE_DEPTH_LUT) var<storage, read_write> coarse_depth_lut: array<CoarseDepthLutEntry>;
+@group(constants::PREPASS_GROUP) @binding(constants::COARSE_RANGE_QUEUE) var<storage, read_write> coarse_range_queue: CoarseAssetRangeQueue;
+@group(constants::PREPASS_GROUP) @binding(constants::COARSE_INTERVAL_HEADS) var<storage, read_write> coarse_interval_heads: array<atomic<u32>>;
+@group(constants::PREPASS_GROUP) @binding(constants::COARSE_INTERVAL_REFS) var<storage, read_write> coarse_interval_refs: CoarseIntervalRefPool;
+@group(constants::PREPASS_GROUP) @binding(constants::COARSE_COUNT_PAGE_TABLE) var<storage, read_write> coarse_count_page_table: array<atomic<u32>>;
+@group(constants::PREPASS_GROUP) @binding(constants::COARSE_COUNT_PAGES) var<storage, read_write> coarse_count_pages: CoarseCountPages;
+@group(constants::PREPASS_GROUP) @binding(constants::STRAND_INSTANCES) var<storage, read> strand_instances: array<StrandInstance>;
+@group(constants::PREPASS_GROUP) @binding(constants::FINE_PAGE_META) var<storage, read_write> fine_page_meta: array<FinePageMeta>;
+@group(constants::PREPASS_GROUP) @binding(constants::FINE_CELL_OFFSETS) var<storage, read_write> fine_cell_offsets: array<u32>;
+@group(constants::PREPASS_GROUP) @binding(constants::FINE_CELL_WRITE_CURSORS) var<storage, read_write> fine_cell_write_cursors: array<atomic<u32>>;
+@group(constants::PREPASS_GROUP) @binding(constants::FINE_SEG_REFS) var<storage, read_write> fine_seg_refs: FineSegRefBuffer;
+@group(constants::PREPASS_GROUP) @binding(constants::VSMS_REQUEST_META) var<storage, read> vsms_request_meta: array<VirtualSurfaceRequestMetaRow>;
+@group(constants::PREPASS_GROUP) @binding(constants::VSMS_REQUEST_BITS) var<storage, read_write> vsms_request_bits: array<atomic<u32>>;
+@group(constants::PREPASS_GROUP) @binding(constants::SHADOW_DOM_SURFACE_IDS) var<storage, read> shadow_dom_surface_ids: array<vec2<u32>>;
+@group(constants::PREPASS_GROUP) @binding(constants::BROAD_INSTANCE_META) var<storage, read_write> broad_instance_meta: array<BroadInstanceMeta>;
+@group(constants::PREPASS_GROUP) @binding(constants::OPAQUE_FINE_DEPTH_TILES) var<storage, read> opaque_fine_depth_tiles: array<vec2<u32>>;
+@group(constants::PREPASS_GROUP) @binding(constants::TELEMETRY) var<storage, read_write> prepass_telemetry: array<atomic<u32>>;
+@group(constants::PREPASS_GROUP) @binding(constants::PROJECTED_SEGMENTS) var<storage, read_write> projected_segments: array<ProjectedSegment>;
+@group(constants::PREPASS_GROUP) @binding(constants::PAGE_CANDIDATE_COUNTS) var<storage, read_write> page_candidate_counts: array<atomic<u32>>;
+@group(constants::PREPASS_GROUP) @binding(constants::PAGE_CANDIDATE_OFFSETS) var<storage, read_write> page_candidate_offsets: array<u32>;
+@group(constants::PREPASS_GROUP) @binding(constants::PAGE_CANDIDATE_CURSORS) var<storage, read_write> page_candidate_cursors: array<atomic<u32>>;
+@group(constants::PREPASS_GROUP) @binding(constants::PAGE_CANDIDATES) var<storage, read_write> page_candidates: array<u32>;
+@group(constants::PREPASS_GROUP) @binding(constants::VIRTUAL_PAGE_CANDIDATE_COUNTS) var<storage, read_write> virtual_page_candidate_counts: array<atomic<u32>>;
+@group(constants::PREPASS_GROUP) @binding(constants::FRUSTUM_INSTANCE_KEEP_PROBABILITIES) var<storage, read_write> frustum_instance_keep_probabilities: array<f32>;
+@group(constants::PREPASS_GROUP) @binding(constants::ACTIVE_FINE_TILE_QUEUE) var<storage, read_write> active_fine_tile_queue: ActiveFineTileQueue;
+@group(constants::PREPASS_GROUP) @binding(constants::ACTIVE_FINE_TILE_FLAGS) var<storage, read_write> active_fine_tile_flags: array<atomic<u32>>;
+@group(constants::PREPASS_GROUP) @binding(constants::ACTIVE_FINE_TILE_BLOCK_COUNTS) var<storage, read_write> active_fine_tile_block_counts: array<atomic<u32>>;
+@group(constants::PREPASS_GROUP) @binding(constants::ACTIVE_FINE_TILE_BLOCK_OFFSETS) var<storage, read_write> active_fine_tile_block_offsets: array<u32>;
 
 var<workgroup> candidate_scan_base: u32;
 var<workgroup> candidate_scan_block_base: u32;
@@ -572,7 +590,7 @@ fn fine_tile_occluded_by_opaque(frustum: FrustumDesc, fine_x: u32, fine_y: u32, 
     return nearest_depth <= farthest_opaque_depth - 1e-4;
 }
 
-fn emit_coarse_asset_range_for_aabb(inst_id: u32, frustum_id: u32, aabb: Aabb, world_from_local: mat4x4<f32>) -> bool {
+fn emit_coarse_asset_range_for_aabb(inst_id: u32, frustum_id: u32, aabb: Aabb, world_from_local: mat4x4<f32>, pad: f32) -> bool {
     if frustum_id >= arrayLength(&frustum_table) {
         return false;
     }
@@ -639,6 +657,10 @@ fn emit_coarse_asset_range_for_aabb(inst_id: u32, frustum_id: u32, aabb: Aabb, w
         any_corner = true;
     }
 
+    // A thick line may touch a neighboring coarse tile or the viewport
+    // even if its centerline is outside it.
+    screen_min -= vec2<f32>(pad);
+    screen_max += vec2<f32>(pad);
     if !any_corner {
         return false;
     }
@@ -663,10 +685,6 @@ fn emit_coarse_asset_range_for_aabb(inst_id: u32, frustum_id: u32, aabb: Aabb, w
     let range_idx = atomicAdd(&coarse_range_queue.tail, 1u);
     if range_idx >= arrayLength(&coarse_range_queue.ranges) {
         return false;
-    }
-    let lookup_idx = inst_id * pc.frustum_count + frustum_id;
-    if lookup_idx < arrayLength(&coarse_range_lookup) {
-        coarse_range_lookup[lookup_idx] = range_idx;
     }
     coarse_range_queue.ranges[range_idx] = CoarseAssetRange(
         inst_id,
@@ -721,14 +739,14 @@ fn broad_prepass(
             let keep_idx = inst_idx * frustum_count + fi;
             var frustum_keep_probability = 0.0;
             if frustum.kind <= 1u {
-                let visible_in_frustum = emit_coarse_asset_range_for_aabb(inst_idx, fi, geo.aabb, instance.world_from_local);
+                let visible_in_frustum = emit_coarse_asset_range_for_aabb(inst_idx, fi, geo.aabb, instance.world_from_local, instance.max_radius_pixels);
                 geo_visible = visible_in_frustum || geo_visible;
                 if visible_in_frustum && frustum.kind == 0u {
-                    let area = aabb_projected_screen_area(fi, geo.aabb, instance.world_from_local);
+                    let area = max(1.0, aabb_projected_screen_area(fi, geo.aabb, instance.world_from_local));
                     frustum_keep_probability = stochastic_camera_keep_probability(strand_count, area);
                     camera_keep_probability = max(camera_keep_probability, frustum_keep_probability);
                 } else if visible_in_frustum && frustum.kind == 1u {
-                    let area = aabb_projected_screen_area(fi, geo.aabb, instance.world_from_local);
+                    let area = max(1.0, aabb_projected_screen_area(fi, geo.aabb, instance.world_from_local));
                     frustum_keep_probability = stochastic_shadow_keep_probability(strand_count, area, frustum);
                     shadow_keep_probability = max(shadow_keep_probability, frustum_keep_probability);
                 }
@@ -783,7 +801,7 @@ fn broad_strand_prepass(@builtin(global_invocation_id) gid: vec3<u32>) {
 
 @compute @workgroup_size(1, 1, 1)
 fn finalize_prepass() {
-    let fine_task_count = atomicLoad(&fine_phase_queue.tail);
+    let fine_task_count = min(atomicLoad(&fine_phase_queue.tail), arrayLength(&fine_phase_queue.tasks));
     let group_count = ceil_div_u32(fine_task_count, FINE_WORKGROUP_SIZE);
     if group_count == 0u {
         dispatch_args[0] = 0u;
@@ -799,8 +817,17 @@ fn finalize_prepass() {
 
 @compute @workgroup_size(1, 1, 1)
 fn finalize_binning() {
-    let binning_task_count = atomicLoad(&binning_queue.tail);
-    let group_count = ceil_div_u32(binning_task_count, FINE_WORKGROUP_SIZE);
+    var count = min(atomicLoad(&binning_queue.tail), arrayLength(&binning_queue.tasks));
+    if pc.scan_load_base != 0u {
+        count = min(atomicLoad(&owners.count), arrayLength(&owners.items));
+    } else {
+        // The scratch and run queues are reused by every view.
+        atomicStore(&owners.count, 0u);
+        owners.reserved_tail = 0u;
+        atomicStore(&camera_raster_tile_run_queue.tail, 0u);
+        atomicStore(&shadow_raster_tile_run_queue.tail, 0u);
+    }
+    let group_count = ceil_div_u32(count, FINE_WORKGROUP_SIZE);
     if group_count == 0u {
         dispatch_args[0] = 0u;
         dispatch_args[1] = 0u;
@@ -1018,7 +1045,7 @@ fn fine_prepass(@builtin(global_invocation_id) gid: vec3<u32>) {
     let task_idx = gid.y * pc.workgroup_offset + gid.x;
     let fine_task_count = atomicLoad(&fine_phase_queue.tail);
 
-    if task_idx >= fine_task_count {
+    if task_idx >= min(fine_task_count, arrayLength(&fine_phase_queue.tasks)) {
         return;
     }
 
@@ -1086,10 +1113,8 @@ fn fine_prepass(@builtin(global_invocation_id) gid: vec3<u32>) {
         let packed_field = pack_binning_field(0u, is_shadow, fi);
         let clip_from_world = clip_from_world_for_frustum(fi);
         let viewport = vec4<f32>(0.0, 0.0, f32(frustum.screen_width), f32(frustum.screen_height));
-        let screen_max = vec2<f32>(
-            max(0.0, f32(frustum.screen_width) - 1e-3),
-            max(0.0, f32(frustum.screen_height) - 1e-3),
-        );
+        let pad = vec2<f32>(instance.max_radius_pixels);
+        let packed_extent = viewport.zw + 2.0 * pad;
         for (var i = 0u; i < segment_count; i = i + 1u) {
             let seg_index = strand_meta.offset + i;
             if seg_index + 1u >= index_count {
@@ -1101,13 +1126,16 @@ fn fine_prepass(@builtin(global_invocation_id) gid: vec3<u32>) {
             let p1_world = instance.world_from_local * vec4<f32>(vertices[vertex_ptr.slab].vs[vertex_base + vi1], 1.0);
             let p0_raw = world_to_screen_raw(p0_world, clip_from_world, viewport);
             let p1_raw = world_to_screen_raw(p1_world, clip_from_world, viewport);
+            if p0_raw.w <= 0.0 && p1_raw.w <= 0.0 {
+                continue;
+            }
             let p0 = vec3<f32>(p0_raw.xy, depth_key_for_frustum(p0_raw.z, frustum));
             let p1 = vec3<f32>(p1_raw.xy, depth_key_for_frustum(p1_raw.z, frustum));
             let clipped = clip_segment_to_box(
                 p0,
                 p1,
-                vec3<f32>(0.0, 0.0, 0.0),
-                vec3<f32>(screen_max, 1.0),
+                vec3<f32>(-pad, 0.0),
+                vec3<f32>(viewport.zw + pad, 1.0),
             );
             if clipped.ok == 0u {
                 continue;
@@ -1116,7 +1144,7 @@ fn fine_prepass(@builtin(global_invocation_id) gid: vec3<u32>) {
             if write_idx < arrayLength(&binning_queue.tasks) && write_idx < arrayLength(&projected_segments) {
                 let binning_task = BinningTask(
                     task.inst_id,
-                    task.strand_local,
+                    strand_meta.material_idx,
                     seg_index,
                     packed_field,
                 );
@@ -1127,10 +1155,9 @@ fn fine_prepass(@builtin(global_invocation_id) gid: vec3<u32>) {
                         shading_queue.task_indices[shading_idx] = write_idx;
                     }
                 }
-                let screen_size = max(vec2<f32>(1.0), vec2<f32>(f32(frustum.screen_width), f32(frustum.screen_height)));
                 projected_segments[write_idx] = ProjectedSegment(
-                    pack2x16unorm(clamp(clipped.p0.xy / screen_size, vec2<f32>(0.0), vec2<f32>(1.0))),
-                    pack2x16unorm(clamp(clipped.p1.xy / screen_size, vec2<f32>(0.0), vec2<f32>(1.0))),
+                    pack2x16unorm(clamp((clipped.p0.xy + pad) / packed_extent, vec2<f32>(0.0), vec2<f32>(1.0))),
+                    pack2x16unorm(clamp((clipped.p1.xy + pad) / packed_extent, vec2<f32>(0.0), vec2<f32>(1.0))),
                     pack2x16unorm(clamp(vec2<f32>(clipped.p0.z, clipped.p1.z), vec2<f32>(0.0), vec2<f32>(1.0))),
                 );
                 frustum_telemetry_add(fi, FRUSTUM_TELEMETRY_EMITTED_SEGMENTS, 1u);
@@ -1295,62 +1322,8 @@ fn get_coarse_count_page(page_table_idx: u32) -> u32 {
     return page_handle - 1u;
 }
 
-fn increment_coarse_count_page_cell(page_idx: u32, local_x: u32, local_y: u32, local_z: u32) {
-    if local_x >= COARSE_FINE_TILE_EXTENT || local_y >= COARSE_FINE_TILE_EXTENT || local_z >= COARSE_DEPTH_SLICES {
-        return;
-    }
-    let cell_idx = (local_z * COARSE_FINE_TILE_EXTENT + local_y) * COARSE_FINE_TILE_EXTENT + local_x;
-    let count_idx = page_idx * COARSE_COUNT_PAGE_SIZE + cell_idx;
-    if count_idx < arrayLength(&coarse_count_pages.counts) {
-        atomicAdd(&coarse_count_pages.counts[count_idx], 1u);
-    }
-}
-
 fn fine_cell_idx(local_x: u32, local_y: u32, local_z: u32) -> u32 {
     return (local_z * COARSE_FINE_TILE_EXTENT + local_y) * COARSE_FINE_TILE_EXTENT + local_x;
-}
-
-fn make_fine_seg_ref(task: BinningTask, meta_id: u32) -> FineSegRef {
-    var material_idx = 0u;
-    if meta_id < arrayLength(&t_strand_metadata) {
-        let meta_ptr = t_strand_metadata[meta_id];
-        if is_valid_ptr(meta_ptr) {
-            let meta_base = meta_ptr.offset / SIZEOF_METADATA;
-            let meta_count = meta_ptr.size / SIZEOF_METADATA;
-            if task.chunk_id < meta_count {
-                let strand_meta = strand_metadata[meta_ptr.slab].ms[meta_base + task.chunk_id];
-                material_idx = strand_meta.material_idx;
-            }
-        }
-    }
-    return FineSegRef(task.id_info, task.seg_idx, material_idx);
-}
-
-fn write_fine_seg_ref(page_idx: u32, local_x: u32, local_y: u32, local_z: u32, seg_ref: FineSegRef) {
-    if local_x >= COARSE_FINE_TILE_EXTENT || local_y >= COARSE_FINE_TILE_EXTENT || local_z >= COARSE_DEPTH_SLICES {
-        return;
-    }
-    if page_idx >= arrayLength(&fine_page_meta) {
-        return;
-    }
-    let cell_idx = fine_cell_idx(local_x, local_y, local_z);
-    let global_cell_idx = page_idx * COARSE_COUNT_PAGE_SIZE + cell_idx;
-    if global_cell_idx >= arrayLength(&fine_cell_offsets) || global_cell_idx >= arrayLength(&fine_cell_write_cursors) {
-        return;
-    }
-    let page_meta = fine_page_meta[page_idx];
-    if page_meta.seg_ref_count == 0u {
-        return;
-    }
-    // The count and fill passes execute the same deterministic traversal.
-    // Prefixing clears this cursor and reserves exactly the counted range, so
-    // reloading the atomic cell count for every emitted reference is redundant.
-    let local_write = atomicAdd(&fine_cell_write_cursors[global_cell_idx], 1u);
-    let dst = page_meta.seg_ref_base + fine_cell_offsets[global_cell_idx] + local_write;
-    if dst >= arrayLength(&fine_seg_refs.refs) {
-        return;
-    }
-    fine_seg_refs.refs[dst] = seg_ref;
 }
 
 fn clip_axis_to_range(p: f32, d: f32, min_v: f32, max_v: f32, t_min: f32, t_max: f32) -> ClipRange {
@@ -1409,526 +1382,98 @@ fn clip_segment_to_box(p0: vec3<f32>, p1: vec3<f32>, box_min: vec3<f32>, box_max
     return ClippedSegment(1u, p0 + d * t_min, p0 + d * t_max);
 }
 
-fn trace_segment_into_coarse_count_page(
-    p0: vec3<f32>,
-    p1: vec3<f32>,
+// Both backends consume the same integer address, avoiding differences
+// from recomputing floating-point intersections during count and fill.
+fn visit_tile(
+    fine: vec2<u32>,
     frustum: FrustumDesc,
-    tile_idx: u32,
-    local_coarse_tile: u32,
-    mark_only: bool,
-    fill_refs: bool,
-    seg_ref: FineSegRef,
-) {
-    let coarse_x = local_coarse_tile % frustum.coarse_tiles_x;
-    let coarse_y = local_coarse_tile / frustum.coarse_tiles_x;
-    let coarse_tile_px_x = max(1u, frustum.froxel_size_x * COARSE_FINE_TILE_EXTENT);
-    let coarse_tile_px_y = max(1u, frustum.froxel_size_y * COARSE_FINE_TILE_EXTENT);
-    let origin = vec2<f32>(f32(coarse_x * coarse_tile_px_x), f32(coarse_y * coarse_tile_px_y));
-    let tile_max = vec2<f32>(
-        min(origin.x + f32(coarse_tile_px_x), f32(frustum.screen_width)),
-        min(origin.y + f32(coarse_tile_px_y), f32(frustum.screen_height)),
-    ) - vec2<f32>(1e-3, 1e-3);
-    let clipped = clip_segment_to_box(
-        p0,
-        p1,
-        vec3<f32>(origin, 0.0),
-        vec3<f32>(max(origin, tile_max), 1.0),
-    );
-    if clipped.ok == 0u {
-        return;
-    }
-
-    let z0_slice = coarse_lut_slice_for_depth(tile_idx, clipped.p0.z);
-    let z1_slice = coarse_lut_slice_for_depth(tile_idx, clipped.p1.z);
-    if z0_slice == INVALID_PTR || z1_slice == INVALID_PTR {
-        return;
-    }
-
-    let min_z_slice = min(z0_slice, z1_slice);
-    let max_z_slice = max(z0_slice, z1_slice);
-    let lut_base = tile_idx * COARSE_DEPTH_SLICES;
-    for (var coarse_z = min_z_slice; coarse_z <= max_z_slice; coarse_z = coarse_z + 1u) {
-        let lut_idx = lut_base + coarse_z;
-        if lut_idx >= arrayLength(&coarse_depth_lut) {
-            continue;
-        }
-        let lut_entry = coarse_depth_lut[lut_idx];
-        if lut_entry.virtual_count_q == 0u {
-            continue;
-        }
-
-        let z_min = dequantize_depth01(lut_entry.z_min_q);
-        let z_max = dequantize_depth01(lut_entry.z_max_q);
-        let depth_clipped = clip_segment_to_box(
-            clipped.p0,
-            clipped.p1,
-            vec3<f32>(origin, z_min),
-            vec3<f32>(max(origin, tile_max), z_max),
-        );
-        if depth_clipped.ok == 0u {
-            continue;
-        }
-
-        let page_table_idx = coarse_count_page_table_idx(tile_idx, coarse_z);
-        if mark_only {
-            mark_coarse_count_page(page_table_idx);
-            if pc.fine_binning_backend != 0u && page_table_idx < arrayLength(&virtual_page_candidate_counts) {
-                atomicAdd(&virtual_page_candidate_counts[page_table_idx], 1u);
-            }
-            continue;
-        }
-
-        let page_idx = get_coarse_count_page(page_table_idx);
-        if page_idx == INVALID_PTR {
-            continue;
-        }
-        if pc.telemetry_enabled != 0u && !fill_refs {
-            let telemetry_idx = TELEMETRY_PAGE_COUNTS_OFFSET + page_idx;
-            if telemetry_idx < arrayLength(&prepass_telemetry) {
-                atomicAdd(&prepass_telemetry[telemetry_idx], 1u);
-            }
-        }
-
-        let z_span = max(z_max - z_min, 1.0 / f32(DEPTH_QUANT_MAX));
-        let p0_local = vec3<f32>(
-            (depth_clipped.p0.x - origin.x) / f32(frustum.froxel_size_x),
-            (depth_clipped.p0.y - origin.y) / f32(frustum.froxel_size_y),
-            clamp((depth_clipped.p0.z - z_min) / z_span, 0.0, 0.999999) * f32(COARSE_DEPTH_SLICES),
-        );
-        let p1_local = vec3<f32>(
-            (depth_clipped.p1.x - origin.x) / f32(frustum.froxel_size_x),
-            (depth_clipped.p1.y - origin.y) / f32(frustum.froxel_size_y),
-            clamp((depth_clipped.p1.z - z_min) / z_span, 0.0, 0.999999) * f32(COARSE_DEPTH_SLICES),
-        );
-
-        let f0 = vec3<i32>(
-            clamp(i32(floor(p0_local.x)), 0, i32(COARSE_FINE_TILE_EXTENT) - 1),
-            clamp(i32(floor(p0_local.y)), 0, i32(COARSE_FINE_TILE_EXTENT) - 1),
-            clamp(i32(floor(p0_local.z)), 0, i32(COARSE_DEPTH_SLICES) - 1),
-        );
-        let f1 = vec3<i32>(
-            clamp(i32(floor(p1_local.x)), 0, i32(COARSE_FINE_TILE_EXTENT) - 1),
-            clamp(i32(floor(p1_local.y)), 0, i32(COARSE_FINE_TILE_EXTENT) - 1),
-            clamp(i32(floor(p1_local.z)), 0, i32(COARSE_DEPTH_SLICES) - 1),
-        );
-        let dir = p1_local - p0_local;
-        let step = vec3<i32>(sgn_i32(dir.x), sgn_i32(dir.y), sgn_i32(dir.z));
-        let safe_dir = select(
-            dir,
-            vec3<f32>(1e-6, 1e-6, 1e-6),
-            abs(dir) < vec3<f32>(1e-6, 1e-6, 1e-6),
-        );
-        let delta_dist = abs(vec3<f32>(1.0, 1.0, 1.0) / safe_dir);
-        var f = f0;
-        var t_max = select(
-            (floor(p0_local) - p0_local) / safe_dir,
-            ((floor(p0_local) + 1.0) - p0_local) / safe_dir,
-            step > vec3(0),
-        );
-        t_max = select(
-            t_max,
-            vec3<f32>(1e38, 1e38, 1e38),
-            abs(dir) < vec3<f32>(1e-6, 1e-6, 1e-6),
-        );
-
-        var safety = 0u;
-        loop {
-            if safety > COARSE_FINE_TILE_EXTENT + COARSE_FINE_TILE_EXTENT + COARSE_DEPTH_SLICES + 3u {
-                break;
-            }
-            let fine_x = coarse_x * COARSE_FINE_TILE_EXTENT + u32(f.x);
-            let fine_y = coarse_y * COARSE_FINE_TILE_EXTENT + u32(f.y);
-            if fine_tile_occluded_by_opaque(frustum, fine_x, fine_y, z_max) {
-                if all(f == f1) {
-                    break;
-                }
-                let a_min = canonical_min_mask(t_max);
-                let fd = select(vec3<i32>(0), step, a_min);
-                let dist = select(vec3<f32>(0), delta_dist, a_min);
-                f += fd;
-                t_max += dist;
-                if any(f < vec3<i32>(0)) || f.x >= i32(COARSE_FINE_TILE_EXTENT) || f.y >= i32(COARSE_FINE_TILE_EXTENT) || f.z >= i32(COARSE_DEPTH_SLICES) {
-                    break;
-                }
-                safety = safety + 1u;
-                continue;
-            }
-            if fill_refs {
-                write_fine_seg_ref(page_idx, u32(f.x), u32(f.y), u32(f.z), seg_ref);
-            } else {
-                increment_coarse_count_page_cell(page_idx, u32(f.x), u32(f.y), u32(f.z));
-            }
-            if all(f == f1) {
-                break;
-            }
-            let a_min = canonical_min_mask(t_max);
-            let fd = select(vec3<i32>(0), step, a_min);
-            let dist = select(vec3<f32>(0), delta_dist, a_min);
-            f += fd;
-            t_max += dist;
-            if any(f < vec3<i32>(0)) || f.x >= i32(COARSE_FINE_TILE_EXTENT) || f.y >= i32(COARSE_FINE_TILE_EXTENT) || f.z >= i32(COARSE_DEPTH_SLICES) {
-                break;
-            }
-            safety = safety + 1u;
-        }
-    }
-}
-
-fn find_coarse_asset_range(inst_id: u32, frustum_id: u32) -> u32 {
-    let lookup_idx = inst_id * pc.frustum_count + frustum_id;
-    if lookup_idx < arrayLength(&coarse_range_lookup) {
-        let range_idx = coarse_range_lookup[lookup_idx];
-        if range_idx != INVALID_PTR && range_idx < arrayLength(&coarse_range_queue.ranges) {
-            let range = coarse_range_queue.ranges[range_idx];
-            if range.geo_id == inst_id && range.frustum_id == frustum_id {
-                return range_idx;
-            }
-        }
-    }
-    return INVALID_PTR;
-}
-
-fn visit_segment_asset_coarse_tiles(p0: vec3<f32>, p1: vec3<f32>, frustum: FrustumDesc, frustum_id: u32, inst_id: u32, mark_only: bool, fill_refs: bool, seg_ref: FineSegRef) {
-    let range_idx = find_coarse_asset_range(inst_id, frustum_id);
-    if range_idx == INVALID_PTR || range_idx >= arrayLength(&coarse_range_queue.ranges) {
-        return;
-    }
-    let range = coarse_range_queue.ranges[range_idx];
-    if range.frustum_id != frustum_id {
-        return;
-    }
-
-    let coarse_tile_px_x = max(1u, frustum.froxel_size_x * COARSE_FINE_TILE_EXTENT);
-    let coarse_tile_px_y = max(1u, frustum.froxel_size_y * COARSE_FINE_TILE_EXTENT);
-    let seg_min = min(p0.xy, p1.xy);
-    let seg_max = max(p0.xy, p1.xy);
-    let min_cx = max(range.min_x, min(u32(max(seg_min.x, 0.0)) / coarse_tile_px_x, frustum.coarse_tiles_x - 1u));
-    let max_cx = min(range.max_x, min(u32(max(seg_max.x, 0.0)) / coarse_tile_px_x, frustum.coarse_tiles_x - 1u));
-    let min_cy = max(range.min_y, min(u32(max(seg_min.y, 0.0)) / coarse_tile_px_y, frustum.coarse_tiles_y - 1u));
-    let max_cy = min(range.max_y, min(u32(max(seg_max.y, 0.0)) / coarse_tile_px_y, frustum.coarse_tiles_y - 1u));
-    if max_cx < min_cx || max_cy < min_cy {
-        return;
-    }
-
-    let coarse_box_min = vec3<f32>(
-        f32(min_cx * coarse_tile_px_x),
-        f32(min_cy * coarse_tile_px_y),
-        0.0,
-    );
-    let coarse_box_max = vec3<f32>(
-        min(f32((max_cx + 1u) * coarse_tile_px_x), f32(frustum.screen_width)) - 1e-3,
-        min(f32((max_cy + 1u) * coarse_tile_px_y), f32(frustum.screen_height)) - 1e-3,
-        1.0,
-    );
-    let clipped = clip_segment_to_box(p0, p1, coarse_box_min, coarse_box_max);
-    if clipped.ok == 0u {
-        return;
-    }
-
-    let p0_coarse = vec2<f32>(
-        clipped.p0.x / f32(coarse_tile_px_x),
-        clipped.p0.y / f32(coarse_tile_px_y),
-    );
-    let p1_coarse = vec2<f32>(
-        clipped.p1.x / f32(coarse_tile_px_x),
-        clipped.p1.y / f32(coarse_tile_px_y),
-    );
-    let f0 = vec2<i32>(
-        clamp(i32(floor(p0_coarse.x)), i32(min_cx), i32(max_cx)),
-        clamp(i32(floor(p0_coarse.y)), i32(min_cy), i32(max_cy)),
-    );
-    let f1 = vec2<i32>(
-        clamp(i32(floor(p1_coarse.x)), i32(min_cx), i32(max_cx)),
-        clamp(i32(floor(p1_coarse.y)), i32(min_cy), i32(max_cy)),
-    );
-
-    let dir = p1_coarse - p0_coarse;
-    let step = vec2<i32>(sgn_i32(dir.x), sgn_i32(dir.y));
-    let safe_dir = select(
-        dir,
-        vec2<f32>(1e-6, 1e-6),
-        abs(dir) < vec2<f32>(1e-6, 1e-6),
-    );
-    let delta_dist = abs(vec2<f32>(1.0, 1.0) / safe_dir);
-    var f = f0;
-    var t_max = select(
-        (floor(p0_coarse) - p0_coarse) / safe_dir,
-        ((floor(p0_coarse) + 1.0) - p0_coarse) / safe_dir,
-        step > vec2<i32>(0, 0),
-    );
-    t_max = select(
-        t_max,
-        vec2<f32>(1e38, 1e38),
-        abs(dir) < vec2<f32>(1e-6, 1e-6),
-    );
-
-    var safety = 0u;
-    let max_steps = (max_cx - min_cx + 1u) + (max_cy - min_cy + 1u) + 2u;
-    loop {
-        if safety > max_steps {
-            break;
-        }
-        if f.x < i32(min_cx) || f.x > i32(max_cx) || f.y < i32(min_cy) || f.y > i32(max_cy) {
-            break;
-        }
-
-        let cx = u32(f.x);
-        let cy = u32(f.y);
-        let local_tile = cy * frustum.coarse_tiles_x + cx;
-        if local_tile < frustum.coarse_depth_tile_count {
-            let tile_idx = frustum.coarse_depth_tile_base + local_tile;
-            trace_segment_into_coarse_count_page(p0, p1, frustum, tile_idx, local_tile, mark_only, fill_refs, seg_ref);
-        }
-
-        if all(f == f1) {
-            break;
-        }
-        let step_x = t_max.x <= t_max.y;
-        if step_x {
-            f.x = f.x + step.x;
-            t_max.x = t_max.x + delta_dist.x;
-        } else {
-            f.y = f.y + step.y;
-            t_max.y = t_max.y + delta_dist.y;
-        }
-        safety = safety + 1u;
-    }
-}
-
-fn scatter_page_candidate(page_idx: u32, task_idx: u32) {
-    if page_idx >= arrayLength(&page_candidate_counts) {
-        return;
-    }
-    if page_idx >= arrayLength(&page_candidate_cursors) || page_idx >= arrayLength(&page_candidate_offsets) {
-        return;
-    }
-    let local_idx = atomicAdd(&page_candidate_cursors[page_idx], 1u);
-    let candidate_count = atomicLoad(&page_candidate_counts[page_idx]);
-    if local_idx >= candidate_count {
-        return;
-    }
-    let dst = page_candidate_offsets[page_idx] + local_idx;
-    if dst < arrayLength(&page_candidates) {
-        page_candidates[dst] = task_idx;
-    }
-}
-
-fn trace_segment_into_candidate_pages(
+    depths: vec2<f32>,
     task_idx: u32,
-    p0: vec3<f32>,
-    p1: vec3<f32>,
-    frustum: FrustumDesc,
-    tile_idx: u32,
-    local_coarse_tile: u32,
 ) {
-    let coarse_x = local_coarse_tile % frustum.coarse_tiles_x;
-    let coarse_y = local_coarse_tile / frustum.coarse_tiles_x;
-    let coarse_tile_px_x = max(1u, frustum.froxel_size_x * COARSE_FINE_TILE_EXTENT);
-    let coarse_tile_px_y = max(1u, frustum.froxel_size_y * COARSE_FINE_TILE_EXTENT);
-    let origin = vec2<f32>(f32(coarse_x * coarse_tile_px_x), f32(coarse_y * coarse_tile_px_y));
-    let tile_max = vec2<f32>(
-        min(origin.x + f32(coarse_tile_px_x), f32(frustum.screen_width)),
-        min(origin.y + f32(coarse_tile_px_y), f32(frustum.screen_height)),
-    ) - vec2<f32>(1e-3, 1e-3);
-    let clipped = clip_segment_to_box(
-        p0,
-        p1,
-        vec3<f32>(origin, 0.0),
-        vec3<f32>(max(origin, tile_max), 1.0),
-    );
-    if clipped.ok == 0u {
+    // The local midpoint is only a sorting key. Reject the tile only if the
+    // entire local span is behind opaque geometry (reverse Z).
+    if fine_tile_occluded_by_opaque(frustum, fine.x, fine.y, max(depths.x, depths.y)) {
         return;
     }
-
-    let z0_slice = coarse_lut_slice_for_depth(tile_idx, clipped.p0.z);
-    let z1_slice = coarse_lut_slice_for_depth(tile_idx, clipped.p1.z);
-    if z0_slice == INVALID_PTR || z1_slice == INVALID_PTR {
+    let coarse = fine / COARSE_FINE_TILE_EXTENT;
+    let tile_idx = frustum.coarse_depth_tile_base + coarse.y * frustum.coarse_tiles_x + coarse.x;
+    let z = (depths.x + depths.y) * 0.5;
+    let coarse_z = coarse_lut_slice_for_depth(tile_idx, z);
+    if coarse_z == INVALID_PTR {
         return;
     }
-
-    let lut_base = tile_idx * COARSE_DEPTH_SLICES;
-    for (var coarse_z = min(z0_slice, z1_slice); coarse_z <= max(z0_slice, z1_slice); coarse_z = coarse_z + 1u) {
-        let lut_idx = lut_base + coarse_z;
-        if lut_idx >= arrayLength(&coarse_depth_lut) {
-            continue;
-        }
-        let lut_entry = coarse_depth_lut[lut_idx];
-        if lut_entry.virtual_count_q == 0u {
-            continue;
-        }
-        let depth_clipped = clip_segment_to_box(
-            clipped.p0,
-            clipped.p1,
-            vec3<f32>(origin, dequantize_depth01(lut_entry.z_min_q)),
-            vec3<f32>(max(origin, tile_max), dequantize_depth01(lut_entry.z_max_q)),
-        );
-        if depth_clipped.ok == 0u {
-            continue;
-        }
-        let page_idx = get_coarse_count_page(coarse_count_page_table_idx(tile_idx, coarse_z));
-        if page_idx != INVALID_PTR {
-            scatter_page_candidate(page_idx, task_idx);
-        }
-    }
-}
-
-fn visit_segment_candidate_pages(
-    task_idx: u32,
-    p0: vec3<f32>,
-    p1: vec3<f32>,
-    frustum: FrustumDesc,
-    frustum_id: u32,
-    inst_id: u32,
-) {
-    let range_idx = find_coarse_asset_range(inst_id, frustum_id);
-    if range_idx == INVALID_PTR || range_idx >= arrayLength(&coarse_range_queue.ranges) {
+    let table_idx = coarse_count_page_table_idx(tile_idx, coarse_z);
+    let lut = coarse_depth_lut[table_idx];
+    let z_min = dequantize_depth01(lut.z_min_q);
+    let z_span = max(dequantize_depth01(lut.z_max_q) - z_min, 1.0 / f32(DEPTH_QUANT_MAX));
+    let fine_z = u32(clamp((z - z_min) / z_span, 0.0, 0.999999) * f32(COARSE_DEPTH_SLICES));
+    let xy = fine % COARSE_FINE_TILE_EXTENT;
+    let slot = atomicAdd(&owners.count, 1u);
+    if slot >= arrayLength(&owners.items) {
         return;
     }
-    let range = coarse_range_queue.ranges[range_idx];
-    if range.frustum_id != frustum_id {
-        return;
+    owners.items[slot] = TileOwner(task_idx, table_idx, fine_cell_idx(xy.x, xy.y, fine_z));
+    mark_coarse_count_page(table_idx);
+    if pc.fine_binning_backend != 0u {
+        atomicAdd(&virtual_page_candidate_counts[table_idx], 1u);
     }
-
-    let coarse_tile_px_x = max(1u, frustum.froxel_size_x * COARSE_FINE_TILE_EXTENT);
-    let coarse_tile_px_y = max(1u, frustum.froxel_size_y * COARSE_FINE_TILE_EXTENT);
-    let seg_min = min(p0.xy, p1.xy);
-    let seg_max = max(p0.xy, p1.xy);
-    let min_cx = max(range.min_x, min(u32(max(seg_min.x, 0.0)) / coarse_tile_px_x, frustum.coarse_tiles_x - 1u));
-    let max_cx = min(range.max_x, min(u32(max(seg_max.x, 0.0)) / coarse_tile_px_x, frustum.coarse_tiles_x - 1u));
-    let min_cy = max(range.min_y, min(u32(max(seg_min.y, 0.0)) / coarse_tile_px_y, frustum.coarse_tiles_y - 1u));
-    let max_cy = min(range.max_y, min(u32(max(seg_max.y, 0.0)) / coarse_tile_px_y, frustum.coarse_tiles_y - 1u));
-    if max_cx < min_cx || max_cy < min_cy {
-        return;
-    }
-
-    let coarse_box_min = vec3<f32>(f32(min_cx * coarse_tile_px_x), f32(min_cy * coarse_tile_px_y), 0.0);
-    let coarse_box_max = vec3<f32>(
-        min(f32((max_cx + 1u) * coarse_tile_px_x), f32(frustum.screen_width)) - 1e-3,
-        min(f32((max_cy + 1u) * coarse_tile_px_y), f32(frustum.screen_height)) - 1e-3,
-        1.0,
-    );
-    let clipped = clip_segment_to_box(p0, p1, coarse_box_min, coarse_box_max);
-    if clipped.ok == 0u {
-        return;
-    }
-
-    let p0_coarse = clipped.p0.xy / vec2<f32>(f32(coarse_tile_px_x), f32(coarse_tile_px_y));
-    let p1_coarse = clipped.p1.xy / vec2<f32>(f32(coarse_tile_px_x), f32(coarse_tile_px_y));
-    let f0 = vec2<i32>(
-        clamp(i32(floor(p0_coarse.x)), i32(min_cx), i32(max_cx)),
-        clamp(i32(floor(p0_coarse.y)), i32(min_cy), i32(max_cy)),
-    );
-    let f1 = vec2<i32>(
-        clamp(i32(floor(p1_coarse.x)), i32(min_cx), i32(max_cx)),
-        clamp(i32(floor(p1_coarse.y)), i32(min_cy), i32(max_cy)),
-    );
-    let dir = p1_coarse - p0_coarse;
-    let step = vec2<i32>(sgn_i32(dir.x), sgn_i32(dir.y));
-    let safe_dir = select(dir, vec2<f32>(1e-6), abs(dir) < vec2<f32>(1e-6));
-    let delta_dist = abs(vec2<f32>(1.0) / safe_dir);
-    var f = f0;
-    var t_max = select(
-        (floor(p0_coarse) - p0_coarse) / safe_dir,
-        ((floor(p0_coarse) + 1.0) - p0_coarse) / safe_dir,
-        step > vec2<i32>(0),
-    );
-    t_max = select(t_max, vec2<f32>(1e38), abs(dir) < vec2<f32>(1e-6));
-    var safety = 0u;
-    let max_steps = (max_cx - min_cx + 1u) + (max_cy - min_cy + 1u) + 2u;
-    loop {
-        if safety > max_steps || f.x < i32(min_cx) || f.x > i32(max_cx) || f.y < i32(min_cy) || f.y > i32(max_cy) {
-            break;
-        }
-        let local_tile = u32(f.y) * frustum.coarse_tiles_x + u32(f.x);
-        if local_tile < frustum.coarse_depth_tile_count {
-            trace_segment_into_candidate_pages(
-                task_idx,
-                p0,
-                p1,
-                frustum,
-                frustum.coarse_depth_tile_base + local_tile,
-                local_tile,
-            );
-        }
-        if all(f == f1) {
-            break;
-        }
-        if t_max.x <= t_max.y {
-            f.x += step.x;
-            t_max.x += delta_dist.x;
-        } else {
-            f.y += step.y;
-            t_max.y += delta_dist.y;
-        }
-        safety += 1u;
-    }
-}
-
-fn scatter_page_candidate_task(task_idx: u32) {
-    let binning_task_count = atomicLoad(&binning_queue.tail);
-    if task_idx >= binning_task_count || task_idx >= arrayLength(&projected_segments) {
-        return;
-    }
-    let task = binning_queue.tasks[task_idx];
-    let frustum_id = unpack_binning_frustum(task.packed_field);
-    if frustum_id >= arrayLength(&frustum_table) {
-        return;
-    }
-    let frustum = frustum_table[frustum_id];
-    if task.id_info >= arrayLength(&strand_instances) {
-        return;
-    }
-    let projected = projected_segments[task_idx];
-    let screen_size = vec2<f32>(f32(frustum.screen_width), f32(frustum.screen_height));
-    let depths = unpack2x16unorm(projected.depths);
-    visit_segment_candidate_pages(
-        task_idx,
-        vec3<f32>(unpack2x16unorm(projected.p0_xy) * screen_size, depths.x),
-        vec3<f32>(unpack2x16unorm(projected.p1_xy) * screen_size, depths.y),
-        frustum,
-        frustum_id,
-        task.id_info,
-    );
-}
-
-fn process_binning_task(task_idx: u32, mark_only: bool, fill_refs: bool) {
-    let binning_task_count = atomicLoad(&binning_queue.tail);
-    if task_idx >= binning_task_count {
-        return;
-    }
-
-    let task = binning_queue.tasks[task_idx];
-    let frustum_id = unpack_binning_frustum(task.packed_field);
-    if frustum_id >= arrayLength(&frustum_table) {
-        return;
-    }
-    let frustum = frustum_table[frustum_id];
-    let inst_id = task.id_info;
-    if inst_id >= arrayLength(&strand_instances) || task_idx >= arrayLength(&projected_segments) {
-        return;
-    }
-
-    let instance = strand_instances[inst_id];
-    let projected = projected_segments[task_idx];
-    let p0_xy = unpack2x16unorm(projected.p0_xy)
-        * vec2<f32>(f32(frustum.screen_width), f32(frustum.screen_height));
-    let p1_xy = unpack2x16unorm(projected.p1_xy)
-        * vec2<f32>(f32(frustum.screen_width), f32(frustum.screen_height));
-    let depths = unpack2x16unorm(projected.depths);
-    let p0 = vec3<f32>(p0_xy, depths.x);
-    let p1 = vec3<f32>(p1_xy, depths.y);
-    var seg_ref = FineSegRef(task.id_info, task.seg_idx, 0u);
-    if fill_refs {
-        seg_ref = make_fine_seg_ref(task, instance.meta_id);
-    }
-
-    visit_segment_asset_coarse_tiles(p0, p1, frustum, frustum_id, inst_id, mark_only, fill_refs, seg_ref);
 }
 
 @compute @workgroup_size(FINE_WORKGROUP_SIZE, 1, 1)
 fn mark_coarse_count_pages_pass(@builtin(global_invocation_id) gid: vec3<u32>) {
     let task_idx = gid.y * pc.workgroup_offset + gid.x;
-    process_binning_task(task_idx, true, false);
+    if task_idx >= atomicLoad(&binning_queue.tail) || task_idx >= arrayLength(&binning_queue.tasks)
+        || task_idx >= arrayLength(&projected_segments) {
+        return;
+    }
+    let task = binning_queue.tasks[task_idx];
+    let frustum_id = unpack_binning_frustum(task.packed_field);
+    let frustum = frustum_table[frustum_id];
+    let instance = strand_instances[task.id_info];
+    let projected = projected_segments[task_idx];
+    let size = vec2<f32>(f32(frustum.screen_width), f32(frustum.screen_height));
+    let pad = instance.max_radius_pixels;
+    let extent = size + vec2<f32>(2.0 * pad);
+    let a = unpack2x16unorm(projected.p0_xy) * extent - vec2<f32>(pad);
+    let b = unpack2x16unorm(projected.p1_xy) * extent - vec2<f32>(pad);
+    let d = b - a;
+    let z = unpack2x16unorm(projected.depths);
+    let tile_size = vec2<f32>(f32(frustum.froxel_size_x), f32(frustum.froxel_size_y));
+    if pc.telemetry_enabled != 0u {
+        let crossings = abs(floor(b / tile_size) - floor(a / tile_size));
+        frustum_telemetry_add(frustum_id, FRUSTUM_TELEMETRY_XY_TILE_BOUND, 1u + u32(crossings.x + crossings.y));
+    }
+    // Visit each XY tile once. Clipping each row before visiting columns
+    // keeps the cost linear in grid crossings for long diagonal segments.
+    // Expand the rectangle of pixel centers by the largest possible radius
+    // along this line, including half a UNORM16 step of projection error.
+    let near_z = min(1.0, max(z.x, z.y) + 0.5 / 65535.0);
+    let radius = mix(instance.min_radius_pixels, instance.max_radius_pixels, near_z);
+    let margin = vec2<f32>(radius - 0.5 + 0.001) + extent * (0.5 / 65535.0);
+    let last = vec2<u32>((size - vec2<f32>(1.0)) / tile_size);
+    let y0 = u32(max(min(a.y, b.y) - margin.y, 0.0) / tile_size.y);
+    let y1 = min(last.y, u32(max(max(a.y, b.y) + margin.y, 0.0) / tile_size.y));
+    for (var y = y0; y <= y1; y += 1u) {
+        let row_min = f32(y) * tile_size.y;
+        let row = clip_axis_to_range(a.y, d.y, row_min - margin.y,
+            min(row_min + tile_size.y, size.y) + margin.y, 0.0, 1.0);
+        if row.ok == 0u {
+            continue;
+        }
+        let x_a = a.x + d.x * row.t_min;
+        let x_b = a.x + d.x * row.t_max;
+        let x0 = u32(max(min(x_a, x_b) - margin.x, 0.0) / tile_size.x);
+        let x1 = min(last.x, u32(max(max(x_a, x_b) + margin.x, 0.0) / tile_size.x));
+        for (var x = x0; x <= x1; x += 1u) {
+            let col_min = f32(x) * tile_size.x;
+            let span = clip_axis_to_range(a.x, d.x, col_min - margin.x,
+                min(col_min + tile_size.x, size.x) + margin.x, row.t_min, row.t_max);
+            if span.ok != 0u {
+                let depths = vec2<f32>(z.x) + (z.y - z.x) * vec2<f32>(span.t_min, span.t_max);
+                visit_tile(vec2<u32>(x, y), frustum, depths, task_idx);
+            }
+        }
+    }
 }
 
 @compute @workgroup_size(WORKGROUP_SIZE, 1, 1)
@@ -1985,8 +1530,20 @@ fn finalize_prefix_dispatch() {
 
 @compute @workgroup_size(FINE_WORKGROUP_SIZE, 1, 1)
 fn binning_queue_pass(@builtin(global_invocation_id) gid: vec3<u32>) {
-    let task_idx = gid.y * pc.workgroup_offset + gid.x;
-    process_binning_task(task_idx, false, false);
+    let idx = gid.y * pc.workgroup_offset + gid.x;
+    if idx >= min(atomicLoad(&owners.count), arrayLength(&owners.items)) {
+        return;
+    }
+    let owner = owners.items[idx];
+    let page_idx = get_coarse_count_page(owner.table_idx);
+    if page_idx == INVALID_PTR {
+        return;
+    }
+    let global_cell = page_idx * COARSE_COUNT_PAGE_SIZE + owner.cell_idx;
+    atomicAdd(&coarse_count_pages.counts[global_cell], 1u);
+    if pc.telemetry_enabled != 0u {
+        atomicAdd(&prepass_telemetry[TELEMETRY_PAGE_COUNTS_OFFSET + page_idx], 1u);
+    }
 }
 
 @compute @workgroup_size(WORKGROUP_SIZE, 1, 1)
@@ -2044,8 +1601,20 @@ fn prefix_page_candidates(
 
 @compute @workgroup_size(FINE_WORKGROUP_SIZE, 1, 1)
 fn scatter_page_candidates(@builtin(global_invocation_id) gid: vec3<u32>) {
-    let task_idx = gid.y * pc.workgroup_offset + gid.x;
-    scatter_page_candidate_task(task_idx);
+    let idx = gid.y * pc.workgroup_offset + gid.x;
+    if idx >= min(atomicLoad(&owners.count), arrayLength(&owners.items)) {
+        return;
+    }
+    let owner = owners.items[idx];
+    let page_idx = get_coarse_count_page(owner.table_idx);
+    if page_idx == INVALID_PTR {
+        return;
+    }
+    let local_idx = atomicAdd(&page_candidate_cursors[page_idx], 1u);
+    let dst = page_candidate_offsets[page_idx] + local_idx;
+    if dst < arrayLength(&page_candidates) {
+        page_candidates[dst] = idx;
+    }
 }
 
 @compute @workgroup_size(COARSE_COUNT_PAGE_SIZE, 1, 1)
@@ -2189,8 +1758,24 @@ fn finalize_telemetry(@builtin(global_invocation_id) gid: vec3<u32>) {
 
 @compute @workgroup_size(FINE_WORKGROUP_SIZE, 1, 1)
 fn fill_fine_seg_refs(@builtin(global_invocation_id) gid: vec3<u32>) {
-    let task_idx = gid.y * pc.workgroup_offset + gid.x;
-    process_binning_task(task_idx, false, true);
+    let idx = gid.y * pc.workgroup_offset + gid.x;
+    if idx >= min(atomicLoad(&owners.count), arrayLength(&owners.items)) {
+        return;
+    }
+    let owner = owners.items[idx];
+    let page_idx = get_coarse_count_page(owner.table_idx);
+    if page_idx == INVALID_PTR {
+        return;
+    }
+    let page = fine_page_meta[page_idx];
+    if page.seg_ref_count == 0u {
+        return;
+    }
+    let global_cell = page_idx * COARSE_COUNT_PAGE_SIZE + owner.cell_idx;
+    let local_write = atomicAdd(&fine_cell_write_cursors[global_cell], 1u);
+    let dst = page.seg_ref_base + fine_cell_offsets[global_cell] + local_write;
+    let task = binning_queue.tasks[owner.task_idx];
+    fine_seg_refs.refs[dst] = FineSegRef(task.id_info, task.seg_idx, task.material_idx);
 }
 
 fn frustum_for_coarse_tile(tile_idx: u32) -> u32 {
@@ -2237,153 +1822,6 @@ fn append_active_fine_tile(frustum_id: u32, coarse_tile_id: u32, local_fine_tile
     }
 }
 
-fn trace_candidate_inside_page(
-    p0: vec3<f32>,
-    p1: vec3<f32>,
-    frustum: FrustumDesc,
-    page_idx: u32,
-    page_desc: FinePageMeta,
-    fill_refs: bool,
-    seg_ref: FineSegRef,
-) {
-    let local_coarse_tile = page_desc.coarse_tile_id - frustum.coarse_depth_tile_base;
-    let coarse_x = local_coarse_tile % frustum.coarse_tiles_x;
-    let coarse_y = local_coarse_tile / frustum.coarse_tiles_x;
-    let coarse_tile_px_x = max(1u, frustum.froxel_size_x * COARSE_FINE_TILE_EXTENT);
-    let coarse_tile_px_y = max(1u, frustum.froxel_size_y * COARSE_FINE_TILE_EXTENT);
-    let origin = vec2<f32>(f32(coarse_x * coarse_tile_px_x), f32(coarse_y * coarse_tile_px_y));
-    let tile_max = vec2<f32>(
-        min(origin.x + f32(coarse_tile_px_x), f32(frustum.screen_width)),
-        min(origin.y + f32(coarse_tile_px_y), f32(frustum.screen_height)),
-    ) - vec2<f32>(1e-3);
-    let lut_idx = page_desc.coarse_tile_id * COARSE_DEPTH_SLICES + page_desc.coarse_z;
-    if lut_idx >= arrayLength(&coarse_depth_lut) {
-        return;
-    }
-    let lut_entry = coarse_depth_lut[lut_idx];
-    if lut_entry.virtual_count_q == 0u {
-        return;
-    }
-    let z_min = dequantize_depth01(lut_entry.z_min_q);
-    let z_max = dequantize_depth01(lut_entry.z_max_q);
-    let coarse_clipped = clip_segment_to_box(
-        p0,
-        p1,
-        vec3<f32>(origin, 0.0),
-        vec3<f32>(max(origin, tile_max), 1.0),
-    );
-    if coarse_clipped.ok == 0u {
-        return;
-    }
-    let clipped = clip_segment_to_box(
-        coarse_clipped.p0,
-        coarse_clipped.p1,
-        vec3<f32>(origin, z_min),
-        vec3<f32>(max(origin, tile_max), z_max),
-    );
-    if clipped.ok == 0u {
-        return;
-    }
-
-    let z_span = max(z_max - z_min, 1.0 / f32(DEPTH_QUANT_MAX));
-    let p0_local = vec3<f32>(
-        (clipped.p0.x - origin.x) / f32(frustum.froxel_size_x),
-        (clipped.p0.y - origin.y) / f32(frustum.froxel_size_y),
-        clamp((clipped.p0.z - z_min) / z_span, 0.0, 0.999999) * f32(COARSE_DEPTH_SLICES),
-    );
-    let p1_local = vec3<f32>(
-        (clipped.p1.x - origin.x) / f32(frustum.froxel_size_x),
-        (clipped.p1.y - origin.y) / f32(frustum.froxel_size_y),
-        clamp((clipped.p1.z - z_min) / z_span, 0.0, 0.999999) * f32(COARSE_DEPTH_SLICES),
-    );
-    let f0 = vec3<i32>(
-        clamp(i32(floor(p0_local.x)), 0, i32(COARSE_FINE_TILE_EXTENT) - 1),
-        clamp(i32(floor(p0_local.y)), 0, i32(COARSE_FINE_TILE_EXTENT) - 1),
-        clamp(i32(floor(p0_local.z)), 0, i32(COARSE_DEPTH_SLICES) - 1),
-    );
-    let f1 = vec3<i32>(
-        clamp(i32(floor(p1_local.x)), 0, i32(COARSE_FINE_TILE_EXTENT) - 1),
-        clamp(i32(floor(p1_local.y)), 0, i32(COARSE_FINE_TILE_EXTENT) - 1),
-        clamp(i32(floor(p1_local.z)), 0, i32(COARSE_DEPTH_SLICES) - 1),
-    );
-    let dir = p1_local - p0_local;
-    let step = vec3<i32>(sgn_i32(dir.x), sgn_i32(dir.y), sgn_i32(dir.z));
-    let safe_dir = select(dir, vec3<f32>(1e-6), abs(dir) < vec3<f32>(1e-6));
-    let delta_dist = abs(vec3<f32>(1.0) / safe_dir);
-    var f = f0;
-    var t_max = select(
-        (floor(p0_local) - p0_local) / safe_dir,
-        ((floor(p0_local) + 1.0) - p0_local) / safe_dir,
-        step > vec3<i32>(0),
-    );
-    t_max = select(t_max, vec3<f32>(1e38), abs(dir) < vec3<f32>(1e-6));
-    var safety = 0u;
-    loop {
-        if safety > COARSE_FINE_TILE_EXTENT + COARSE_FINE_TILE_EXTENT + COARSE_DEPTH_SLICES + 3u {
-            break;
-        }
-        let fine_x = coarse_x * COARSE_FINE_TILE_EXTENT + u32(f.x);
-        let fine_y = coarse_y * COARSE_FINE_TILE_EXTENT + u32(f.y);
-        if !fine_tile_occluded_by_opaque(frustum, fine_x, fine_y, z_max) {
-            let cell_idx = fine_cell_idx(u32(f.x), u32(f.y), u32(f.z));
-            if fill_refs {
-                let local_write = atomicAdd(&csr_cell_cursors[cell_idx], 1u);
-                let global_cell_idx = page_idx * COARSE_COUNT_PAGE_SIZE + cell_idx;
-                let dst = csr_page_ref_base + fine_cell_offsets[global_cell_idx] + local_write;
-                if dst < arrayLength(&fine_seg_refs.refs) {
-                    fine_seg_refs.refs[dst] = seg_ref;
-                }
-            } else {
-                atomicAdd(&csr_cell_counts[cell_idx], 1u);
-            }
-        }
-        if all(f == f1) {
-            break;
-        }
-        let a_min = canonical_min_mask(t_max);
-        f += select(vec3<i32>(0), step, a_min);
-        t_max += select(vec3<f32>(0), delta_dist, a_min);
-        if any(f < vec3<i32>(0)) || f.x >= i32(COARSE_FINE_TILE_EXTENT) || f.y >= i32(COARSE_FINE_TILE_EXTENT) || f.z >= i32(COARSE_DEPTH_SLICES) {
-            break;
-        }
-        safety += 1u;
-    }
-}
-
-fn process_candidate_for_page(
-    task_idx: u32,
-    page_idx: u32,
-    page_desc: FinePageMeta,
-    frustum_id: u32,
-    frustum: FrustumDesc,
-    fill_refs: bool,
-) {
-    if task_idx >= atomicLoad(&binning_queue.tail) || task_idx >= arrayLength(&projected_segments) {
-        return;
-    }
-    let task = binning_queue.tasks[task_idx];
-    if unpack_binning_frustum(task.packed_field) != frustum_id || task.id_info >= arrayLength(&strand_instances) {
-        return;
-    }
-    let projected = projected_segments[task_idx];
-    let screen_size = vec2<f32>(f32(frustum.screen_width), f32(frustum.screen_height));
-    let depths = unpack2x16unorm(projected.depths);
-    var seg_ref = FineSegRef(task.id_info, task.seg_idx, 0u);
-    if fill_refs {
-        let instance = strand_instances[task.id_info];
-        seg_ref = make_fine_seg_ref(task, instance.meta_id);
-    }
-    trace_candidate_inside_page(
-        vec3<f32>(unpack2x16unorm(projected.p0_xy) * screen_size, depths.x),
-        vec3<f32>(unpack2x16unorm(projected.p1_xy) * screen_size, depths.y),
-        frustum,
-        page_idx,
-        page_desc,
-        fill_refs,
-        seg_ref,
-    );
-}
-
 @compute @workgroup_size(COARSE_COUNT_PAGE_SIZE, 1, 1)
 fn build_fine_pages_csr(
     @builtin(workgroup_id) workgroup_id: vec3<u32>,
@@ -2411,7 +1849,6 @@ fn build_fine_pages_csr(
     if frustum_id == INVALID_PTR || page_idx >= arrayLength(&page_candidate_offsets) || page_idx >= arrayLength(&page_candidate_counts) {
         return;
     }
-    let frustum = frustum_table[frustum_id];
     let candidate_base = page_candidate_offsets[page_idx];
     let candidate_count = atomicLoad(&page_candidate_counts[page_idx]);
     let candidate_range_valid = candidate_base <= arrayLength(&page_candidates)
@@ -2419,14 +1856,8 @@ fn build_fine_pages_csr(
 
     if candidate_range_valid {
         for (var candidate_local = lane; candidate_local < candidate_count; candidate_local += COARSE_COUNT_PAGE_SIZE) {
-            process_candidate_for_page(
-                page_candidates[candidate_base + candidate_local],
-                page_idx,
-                page_desc,
-                frustum_id,
-                frustum,
-                false,
-            );
+            let candidate = page_candidates[candidate_base + candidate_local];
+            atomicAdd(&csr_cell_counts[owners.items[candidate].cell_idx], 1u);
         }
     }
     workgroupBarrier();
@@ -2494,14 +1925,16 @@ fn build_fine_pages_csr(
 
     if csr_page_valid != 0u {
         for (var candidate_local = lane; candidate_local < candidate_count; candidate_local += COARSE_COUNT_PAGE_SIZE) {
-            process_candidate_for_page(
-                page_candidates[candidate_base + candidate_local],
-                page_idx,
-                page_desc,
-                frustum_id,
-                frustum,
-                true,
-            );
+            let candidate = page_candidates[candidate_base + candidate_local];
+            let owner = owners.items[candidate];
+            let task = binning_queue.tasks[owner.task_idx];
+            let cell = owner.cell_idx;
+            let local_write = atomicAdd(&csr_cell_cursors[cell], 1u);
+            let global_cell = page_idx * COARSE_COUNT_PAGE_SIZE + cell;
+            let dst = csr_page_ref_base + fine_cell_offsets[global_cell] + local_write;
+            if dst < arrayLength(&fine_seg_refs.refs) {
+                fine_seg_refs.refs[dst] = FineSegRef(task.id_info, task.seg_idx, task.material_idx);
+            }
         }
     }
 }
@@ -2828,6 +2261,7 @@ fn emit_raster_work(
             camera_raster_tile_run_queue.items[tile_run_idx] = run;
         }
         frustum_telemetry_add(frustum_id, FRUSTUM_TELEMETRY_RASTER_RUNS, 1u);
+        frustum_telemetry_add(frustum_id, FRUSTUM_TELEMETRY_NONEMPTY_CELLS, tile_run_work_count);
         frustum_telemetry_add(frustum_id, FRUSTUM_TELEMETRY_RASTER_LOAD, tile_run_load_score);
         frustum_telemetry_max(frustum_id, FRUSTUM_TELEMETRY_MAX_RASTER_LOAD, tile_run_load_score);
     }

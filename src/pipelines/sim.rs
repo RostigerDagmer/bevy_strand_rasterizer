@@ -78,6 +78,7 @@ impl FromWorld for StrandSimulatorPipeline {
         .concat();
 
         let pipeline = pipeline_cache.queue_compute_pipeline(ComputePipelineDescriptor {
+            constants: Default::default(),
             label: Some("strand_simulation_pipeline".into()),
             layout: vec![Self::bind_group_layout_descriptor()],
             shader: shading_shader,

@@ -1,8 +1,19 @@
-#import bevy_render::view::View
-#import bevy_render::mesh::mesh_bindings::Instance // If needed for transforms
-#import bevy_pbr::mesh_view_types as types
-#import "embedded://strand_software_rasterizer/shaders/common.wgsl"::{ find_clip_bounds, world_to_screen, world_to_screen_aabbnorm, screen_to_world, calculate_froxel_index, wang_hash, hash_to_unit_float, canonical_min, canonical_min_mask}
-#import "embedded://strand_software_rasterizer/shaders/spline.wgsl"::{
+@if((STAGE_SCAN_SUMS || STAGE_SCAN_LAST || STAGE_SCAN_PRFX))
+import strand_software_rasterizer::shaders::prefix_sum::{
+    get_scan_workgroup_index,
+    workgroup_inclusive_scan_blelloch,
+    workgroup_exclusive_scan,
+    SCAN_THREADS,
+    SCAN_SUBGROUP_THREADS,
+    SCAN_SUBGROUPS,
+    subgroup_partials,
+    wg_scan_storage
+};
+import bevy_render::view::View;
+
+import bevy_pbr::render::mesh_view_types as types;
+import strand_software_rasterizer::shaders::common::{ find_clip_bounds, world_to_screen, world_to_screen_aabbnorm, screen_to_world, calculate_froxel_index, wang_hash, hash_to_unit_float, canonical_min, canonical_min_mask};
+import strand_software_rasterizer::shaders::spline::{
     solve_cubic_3d,
     catmull_rom_t,
     catmull_rom_T_a,
@@ -13,7 +24,16 @@
     catmull_rom_coefficients_3d,
     catmull_rom_spline_roots_3d,
     spline_derivative_at,
-    min_root_above }
+    min_root_above };
+
+import strand_software_rasterizer::shaders::types::{
+    Aabb,
+    FroxelConfig,
+    SegmentRef,
+    StrandGeo,
+    StrandMeta,
+    PushConstants,
+};
 
 const LIGHT_INDEX: u32 = 0u; // Example constant for light index TODO: compute prepass -> indirect dispatch -> light index from uniforms
 const CULL_MAX_DIST: f32 = 100.0;
@@ -22,15 +42,6 @@ const SHADOW_MAP_BOOST_FACTOR: f32 = 3.0;
 const MODE: u32 = 0u; // 0 = linear, 1 = adaptive tesselation, 3 = analytical splines
 
 // --- Structures ---
-
-#import "embedded://strand_software_rasterizer/shaders/types.wgsl"::{
-    Aabb,
-    FroxelConfig,
-    SegmentRef,
-    StrandGeo,
-    StrandMeta,
-    PushConstants,
-}
 
 var<immediate> pc: PushConstants;
 
@@ -74,7 +85,7 @@ fn stochastic_cull_light(aabb_clip: mat2x3<f32>, sample_threshold: f32) -> bool 
     // return false;
 }
 
-#ifdef STAGE_PLACE
+@if(STAGE_PLACE)
 fn add_segment_ref_to_froxel(froxel_x: u32, froxel_y: u32, froxel_z: u32, segment_ref: SegmentRef, cfg: FroxelConfig) -> bool {
     // Optional AABB Check
     // if (froxel_x < cfg.aabb_min_x || ...) { return false; }
@@ -100,9 +111,8 @@ fn add_segment_ref_to_froxel(froxel_x: u32, froxel_y: u32, froxel_z: u32, segmen
     }
     return false;
 }
-#endif
 
-#ifdef STAGE_COUNT
+@if(STAGE_COUNT)
 fn add_segment_ref_to_froxel(froxel_x: u32, froxel_y: u32, froxel_z: u32, cfg: FroxelConfig) -> bool {
     // Check AABB (example uses screen coords, adjust if AABB is in froxel coords)
     // if (froxel_x < cfg.aabb_min_x || ... ) { return false; }
@@ -115,7 +125,6 @@ fn add_segment_ref_to_froxel(froxel_x: u32, froxel_y: u32, froxel_z: u32, cfg: F
     }
     return false;
 }
-#endif
 
 
 fn emit_xy_dilated(
@@ -123,10 +132,8 @@ fn emit_xy_dilated(
     r_ix: i32,
     r_iy: i32,
     max_f: vec3<i32>,
-    cfg: FroxelConfig
-#ifdef STAGE_PLACE
-  , seg_ref: SegmentRef
-#endif
+    cfg: FroxelConfig,
+    @if(STAGE_PLACE) seg_ref: SegmentRef,
 ) -> bool {
     // Clamp the stamp rectangle to grid bounds.
     let x0 = max(0, f.x - r_ix);
@@ -153,17 +160,15 @@ fn emit_xy_dilated(
             }
             if (!passing) { continue; }
 
-            #ifdef STAGE_COUNT
+            @if(STAGE_COUNT)
             if (!add_segment_ref_to_froxel(u32(xx), u32(yy), u32(f.z), cfg)) {
                 return false;
             }
-            #endif
 
-            #ifdef STAGE_PLACE
+            @if(STAGE_PLACE)
             if (!add_segment_ref_to_froxel(u32(xx), u32(yy), u32(f.z), seg_ref, cfg)) {
                 return false;
             }
-            #endif
         }
     }
     return true;
@@ -171,22 +176,14 @@ fn emit_xy_dilated(
 
 
 
-#ifdef STAGE_COUNT
-#define COUNT_OR_PLACE
-#endif
-
-#ifdef STAGE_PLACE
-#define COUNT_OR_PLACE
-#endif
 
 
-#ifdef COUNT_OR_PLACE
 
-#ifdef STAGE_COUNT
-fn trace_segment_through_froxels_linear(p0: vec3<f32>, p1: vec3<f32>, cfg: FroxelConfig) {
-#else
-fn trace_segment_through_froxels_linear(p0: vec3<f32>, p1: vec3<f32>, seg_ref: SegmentRef, cfg: FroxelConfig) {
-#endif
+
+
+
+@if((STAGE_COUNT || STAGE_PLACE))
+fn trace_segment_through_froxels_linear(p0: vec3<f32>, p1: vec3<f32>, @if(STAGE_PLACE) seg_ref: SegmentRef, cfg: FroxelConfig) {
     // Input p0, p1 are screen-space coordinates (x, y, depth [0,1])
     if p0.x < 0.0 || p1.x < 0.0 { return; } // Skip off-screen or behind camera
     let r_ix = 0; //i32(ceil(half_thickness_px / f32(cfg.froxel_size_x)));
@@ -268,25 +265,19 @@ fn trace_segment_through_froxels_linear(p0: vec3<f32>, p1: vec3<f32>, seg_ref: S
         // Add segment count to current froxel IF it's within valid bounds
         if in_bounds(f, max_f) {
             if (zero_thickness) {
-                #ifdef STAGE_COUNT
+                @if(STAGE_COUNT)
                 if !add_segment_ref_to_froxel(u32(f.x), u32(f.y), u32(f.z), cfg) {
                     // Optional: handle case where buffer is full, though unlikely for count
                     break;
                 }
-                #endif
-                #ifdef STAGE_PLACE
+                @if(STAGE_PLACE)
                 if !add_segment_ref_to_froxel(u32(f.x), u32(f.y), u32(f.z), seg_ref, cfg) {
                     // Optional: handle case where buffer is full
                     break;
                 }
-                #endif
             } else {
-                if (!emit_xy_dilated(
-                                f, r_ix, r_iy, max_f, cfg
-                                #ifdef STAGE_PLACE
-                                , seg_ref
-                                #endif
-                            )) { break; }
+                @if(STAGE_COUNT) if (!emit_xy_dilated(f, r_ix, r_iy, max_f, cfg)) { break; }
+                @if(STAGE_PLACE) if (!emit_xy_dilated(f, r_ix, r_iy, max_f, cfg, seg_ref)) { break; }
             }
 
         } else {
@@ -312,7 +303,7 @@ fn trace_segment_through_froxels_linear(p0: vec3<f32>, p1: vec3<f32>, seg_ref: S
         let g_f1 = f > f1;
         let l_f1 = f < f1;
 
-        if any(pos_step && g_f1) || any(neg_step && l_f1) {
+        if any(pos_step & g_f1) || any(neg_step & l_f1) {
              break;
         }
     }
@@ -322,11 +313,8 @@ fn trace_segment_through_froxels_linear(p0: vec3<f32>, p1: vec3<f32>, seg_ref: S
 ///
 
 
-#ifdef STAGE_COUNT
-fn trace_segment_through_froxels_analytical(p0: vec3<f32>, p1: vec3<f32>, p2: vec3<f32>, p3: vec3<f32>, alpha: f32, cfg: FroxelConfig) {
-#else
-fn trace_segment_through_froxels_analytical(p0: vec3<f32>, p1: vec3<f32>, p2: vec3<f32>, p3: vec3<f32>, alpha: f32, seg_ref: SegmentRef, cfg: FroxelConfig) {
-#endif
+@if((STAGE_COUNT || STAGE_PLACE))
+fn trace_segment_through_froxels_analytical(p0: vec3<f32>, p1: vec3<f32>, p2: vec3<f32>, p3: vec3<f32>, alpha: f32, @if(STAGE_PLACE) seg_ref: SegmentRef, cfg: FroxelConfig) {
 
     var t_curr = 0.0;
     let ts = catmull_rom_t(p0, p1, p2, p3, alpha);
@@ -397,16 +385,14 @@ fn trace_segment_through_froxels_analytical(p0: vec3<f32>, p1: vec3<f32>, p2: ve
 
         // add into that froxel
         if in_bounds(f, max_f) {
-            #ifdef STAGE_COUNT
+            @if(STAGE_COUNT)
             if !add_segment_ref_to_froxel(u32(f.x), u32(f.y), u32(f.z), cfg) {
                 break;
             }
-            #endif
-            #ifdef STAGE_PLACE
+            @if(STAGE_PLACE)
             if !add_segment_ref_to_froxel(u32(f.x), u32(f.y), u32(f.z), seg_ref, cfg) {
                 break;
             }
-            #endif
         } else {
             break;  // walked off the grid
         }
@@ -416,22 +402,29 @@ fn trace_segment_through_froxels_analytical(p0: vec3<f32>, p1: vec3<f32>, p2: ve
 
     return;
 }
-#endif // COUNT_OR PLACE
 
 
 
 // --- STAGE_COUNT ---
-#ifdef STAGE_COUNT
 
-@group(0) @binding(#VERTEX_BUFFER) var<storage, read> vertices: array<vec4<f32>>;
-@group(0) @binding(#INDEX_BUFFER) var<storage, read> indices: array<u32>;
-@group(0) @binding(#META_BUFFER) var<storage, read> strand_metadata: array<StrandMeta>; // Use meta buffer
-@group(0) @binding(#TILE_COUNTS_BUFFER) var<storage, read_write> tile_counts_buffer: array<atomic<u32>>;
-@group(0) @binding(#FROXEL_CONFIG) var<uniform> config: FroxelConfig;
-@group(0) @binding(#VIEW_UNIFORM) var<uniform> view: View; // Or ViewUniform
-@group(0) @binding(#LIGHT_UNIFORM) var<uniform> lights: types::Lights;
-@group(0) @binding(#GEO_BUFFER) var<storage, read> geos: array<StrandGeo>; // Has AABB for bounds check
+@if(STAGE_COUNT)
+@group(0) @binding(constants::VERTEX_BUFFER) var<storage, read> vertices: array<vec4<f32>>;
+@if(STAGE_COUNT)
+@group(0) @binding(constants::INDEX_BUFFER) var<storage, read> indices: array<u32>;
+@if(STAGE_COUNT)
+@group(0) @binding(constants::META_BUFFER) var<storage, read> strand_metadata: array<StrandMeta>; // Use meta buffer
+@if(STAGE_COUNT)
+@group(0) @binding(constants::TILE_COUNTS_BUFFER) var<storage, read_write> tile_counts_buffer: array<atomic<u32>>;
+@if(STAGE_COUNT)
+@group(0) @binding(constants::FROXEL_CONFIG) var<uniform> config: FroxelConfig;
+@if(STAGE_COUNT)
+@group(0) @binding(constants::VIEW_UNIFORM) var<uniform> view: View; // Or ViewUniform
+@if(STAGE_COUNT)
+@group(0) @binding(constants::LIGHT_UNIFORM) var<uniform> lights: types::Lights;
+@if(STAGE_COUNT)
+@group(0) @binding(constants::GEO_BUFFER) var<storage, read> geos: array<StrandGeo>; // Has AABB for bounds check
 
+@if(STAGE_COUNT)
 @compute @workgroup_size(64, 1, 1) // Match Rust dispatch size if possible
 fn count_strands(@builtin(global_invocation_id) id: vec3<u32>) {
     let strand_idx = id.x; // Assuming dispatching per strand
@@ -446,26 +439,34 @@ fn count_strands(@builtin(global_invocation_id) id: vec3<u32>) {
     let sample_threshold = hash_to_unit_float(strand_hash);
     var mode = MODE;
 
-    #ifdef SHADOWS
+        @if(SHADOWS)
         mode = 0u; // TODO: use analytical splines for shadows
+        @if(SHADOWS)
         let light: types::DirectionalLight = lights.directional_lights[LIGHT_INDEX];
+        @if(SHADOWS)
         let cascade = light.cascades[0]; // TODO: select cascade based on distance
+        @if(SHADOWS)
         let clip_from_world = cascade.clip_from_world;
+        @if(SHADOWS)
         let aabb_clip = find_clip_bounds(clip_from_world, aabb.min, aabb.max);
         // culling
+        @if(SHADOWS)
         if stochastic_cull_camera(view, aabb, sample_threshold) {
             return;
         }
+        @if(SHADOWS)
         let aabb_znear_zfar = vec2<f32>(aabb_clip[0].z, aabb_clip[1].z);
-    #else
+        @if(!SHADOWS)
         let clip_from_world = view.unjittered_clip_from_world;
         // culling
+        @if(!SHADOWS)
         if stochastic_cull_camera(view, aabb, sample_threshold) {
             return;
         }
+        @if(!SHADOWS)
         let aabb_clip = find_clip_bounds(clip_from_world, aabb.min, aabb.max);
+        @if(!SHADOWS)
         let aabb_znear_zfar = vec2<f32>(aabb_clip[0].z, aabb_clip[1].z);
-    #endif
 
     let strand_meta = strand_metadata[strand_idx];
     let num_vertices_in_strand = strand_meta.count;
@@ -479,13 +480,14 @@ fn count_strands(@builtin(global_invocation_id) id: vec3<u32>) {
         case 2u: { // Analytical splines
             let p1_world = vertices[indices[start_vertex_offset]];
             let p2_world = vertices[indices[start_vertex_offset + 1]];
-            #ifdef SHADOWS
+                @if(SHADOWS)
                 var p1 = world_to_screen_aabbnorm(p1_world, clip_from_world, f32(config.screen_width), f32(config.screen_height), aabb_clip);
+                @if(SHADOWS)
                 var p2 = world_to_screen_aabbnorm(p2_world, clip_from_world, f32(config.screen_width), f32(config.screen_height), aabb_clip);
-            #else
+                @if(!SHADOWS)
                 var p1 = world_to_screen(p1_world, clip_from_world, f32(config.screen_width), f32(config.screen_height), aabb_znear_zfar);
+                @if(!SHADOWS)
                 var p2 = world_to_screen(p2_world, clip_from_world, f32(config.screen_width), f32(config.screen_height), aabb_znear_zfar);
-            #endif
 
             if num_vertices_in_strand == 2 {
                 // If there are only two vertices, we can just trace a line segment
@@ -504,11 +506,10 @@ fn count_strands(@builtin(global_invocation_id) id: vec3<u32>) {
                 let p2_idx = start_vertex_offset + i;
                 let p3_world = vertices[indices[p2_idx + 1u]];
 
-                #ifdef SHADOWS
+                    @if(SHADOWS)
                     var p3 = world_to_screen_aabbnorm(p3_world, clip_from_world, f32(config.screen_width), f32(config.screen_height), aabb_clip);
-                #else
+                    @if(!SHADOWS)
                     p3 = world_to_screen(p3_world, clip_from_world, f32(config.screen_width), f32(config.screen_height), aabb_znear_zfar);
-                #endif
 
                 trace_segment_through_froxels_analytical(p0, p1, p2, p3, alpha, config);
                 p0 = p1;
@@ -522,11 +523,10 @@ fn count_strands(@builtin(global_invocation_id) id: vec3<u32>) {
         default: {
             var prev_vtx = vertices[indices[start_vertex_offset]];
 
-            #ifdef SHADOWS
+                @if(SHADOWS)
                 var prev_screen_pos = world_to_screen_aabbnorm(prev_vtx, clip_from_world, f32(config.screen_width), f32(config.screen_height), aabb_clip);
-            #else
+                @if(!SHADOWS)
                 var prev_screen_pos = world_to_screen(prev_vtx, clip_from_world, f32(config.screen_width), f32(config.screen_height), aabb_znear_zfar);
-            #endif
 
             for (var i = 1u; i < num_vertices_in_strand; i = i + 1u) {
                 let current_vtx_idx = indices[start_vertex_offset + i];
@@ -534,11 +534,10 @@ fn count_strands(@builtin(global_invocation_id) id: vec3<u32>) {
 
                 let current_vtx = vertices[current_vtx_idx];
 
-                #ifdef SHADOWS
+                    @if(SHADOWS)
                     var current_screen_pos = world_to_screen_aabbnorm(current_vtx, clip_from_world, f32(config.screen_width), f32(config.screen_height), aabb_clip);
-                #else
+                    @if(!SHADOWS)
                     let current_screen_pos = world_to_screen(current_vtx, clip_from_world, f32(config.screen_width), f32(config.screen_height), aabb_znear_zfar);
-                #endif
 
                 trace_segment_through_froxels_linear(prev_screen_pos, current_screen_pos, config);
                 prev_screen_pos = current_screen_pos;
@@ -547,46 +546,30 @@ fn count_strands(@builtin(global_invocation_id) id: vec3<u32>) {
     }
 }
 
-#endif // STAGE_COUNT
 
 // --- STAGE_SCAN_* ---
 
 // Common code for all scan stages
-#ifdef STAGE_SCAN_SUMS
-#define SCAN_STAGE
-#endif
-#ifdef STAGE_SCAN_LAST
-#define SCAN_STAGE
-#endif
-#ifdef STAGE_SCAN_PRFX
-#define SCAN_STAGE
-#endif
 
-#ifdef SCAN_STAGE
+
+
+
 
 // Helpers
 
 // Common scan bindings
-@group(0) @binding(#TILE_COUNTS_BUFFER) var<storage, read> input_counts: array<u32>; // tile_counts_buffer (non-atomic read)
-@group(0) @binding(#TILE_OFFSETS_BUFFER) var<storage, read_write> output_offsets: array<u32>; // tile_offsets_buffer
+@if((STAGE_SCAN_SUMS || STAGE_SCAN_LAST || STAGE_SCAN_PRFX))
+@group(0) @binding(constants::TILE_COUNTS_BUFFER) var<storage, read> input_counts: array<u32>; // tile_counts_buffer (non-atomic read)
+@if((STAGE_SCAN_SUMS || STAGE_SCAN_LAST || STAGE_SCAN_PRFX))
+@group(0) @binding(constants::TILE_OFFSETS_BUFFER) var<storage, read_write> output_offsets: array<u32>; // tile_offsets_buffer
 
-#import "embedded://strand_software_rasterizer/shaders/prefix_sum.wgsl"::{
-    get_scan_workgroup_index,
-    workgroup_inclusive_scan_blelloch,
-    workgroup_exclusive_scan,
-    SCAN_THREADS,
-    SCAN_SUBGROUP_THREADS,
-    SCAN_SUBGROUPS,
-    subgroup_partials,
-    wg_scan_storage
-}
 
-#endif // SCAN_STAGE COMMON
+
 
 // --- Scan Stages ---
 
-#ifdef STAGE_SCAN_SUMS
 // Up-Sweep Stage: Calculates block sums and intermediate 'y' values for Blelloch down-sweep.
+@if(STAGE_SCAN_SUMS)
 @compute @workgroup_size(SCAN_THREADS, 1, 1)
 fn scan_sums(
     @builtin(workgroup_id) workgroup_id: vec3u,
@@ -633,10 +616,9 @@ fn scan_sums(
         }
     }
 }
-#endif // STAGE_SCAN_SUMS
 
-#ifdef STAGE_SCAN_LAST
 // Top-Level Scan Stage: Performs exclusive scan on the highest level block sums.
+@if(STAGE_SCAN_LAST)
 @compute @workgroup_size(SCAN_THREADS, 1, 1)
 fn scan_last(
     @builtin(local_invocation_id) local_id: vec3u,
@@ -676,10 +658,9 @@ fn scan_last(
         output_offsets[pc.scan_save_base] = 0u;
     }
 }
-#endif // STAGE_SCAN_LAST
 
-#ifdef STAGE_SCAN_PRFX
 // Down-Sweep Stage: Propagates block prefixes down and combines with intermediate 'y' values.
+@if(STAGE_SCAN_PRFX)
 @compute @workgroup_size(SCAN_THREADS, 1, 1)
 fn scan_prfx(
     @builtin(workgroup_id) workgroup_id: vec3u,
@@ -721,15 +702,16 @@ fn scan_prfx(
         output_offsets[data_rw_idx] = final_value;
     }
 }
-#endif // STAGE_SCAN_PRFX
 
 
 // --- STAGE_INIT_PLACE ---
-#ifdef STAGE_INIT_PLACE
 
-@group(0) @binding(#TILE_OFFSETS_BUFFER) var<storage, read> tile_offsets_buffer: array<u32>;
-@group(0) @binding(#CURRENT_TILE_WRITE_INDICES) var<storage, read_write> current_tile_write_indices_buffer: array<atomic<u32>>;
+@if(STAGE_INIT_PLACE)
+@group(0) @binding(constants::TILE_OFFSETS_BUFFER) var<storage, read> tile_offsets_buffer: array<u32>;
+@if(STAGE_INIT_PLACE)
+@group(0) @binding(constants::CURRENT_TILE_WRITE_INDICES) var<storage, read_write> current_tile_write_indices_buffer: array<atomic<u32>>;
 
+@if(STAGE_INIT_PLACE)
 @compute @workgroup_size(256, 1, 1) // Example workgroup size
 fn init_placement_idx(@builtin(global_invocation_id) id: vec3<u32>) {
     let tile_idx = id.x;
@@ -746,21 +728,29 @@ fn init_placement_idx(@builtin(global_invocation_id) id: vec3<u32>) {
     atomicStore(&current_tile_write_indices_buffer[tile_idx], offset_val);
 }
 
-#endif // STAGE_INIT_PLACE
 
 // --- STAGE_PLACE ---
-#ifdef STAGE_PLACE
 
-@group(0) @binding(#VERTEX_BUFFER) var<storage, read> vertices: array<vec4<f32>>;
-@group(0) @binding(#INDEX_BUFFER) var<storage, read> indices: array<u32>;
-@group(0) @binding(#META_BUFFER) var<storage, read> strand_metadata: array<StrandMeta>;
-@group(0) @binding(#CURRENT_TILE_WRITE_INDICES) var<storage, read_write> current_tile_write_indices_buffer: array<atomic<u32>>;
-@group(0) @binding(#FROXEL_TILE_BUFFER) var<storage, read_write> packed_segments_buffer: array<SegmentRef>; // Write-only effectively
-@group(0) @binding(#FROXEL_CONFIG) var<uniform> config: FroxelConfig;
-@group(0) @binding(#VIEW_UNIFORM) var<uniform> view: View;
-@group(0) @binding(#LIGHT_UNIFORM) var<uniform> lights: types::Lights;
-@group(0) @binding(#GEO_BUFFER) var<storage, read> geos: array<StrandGeo>; // Has AABB for bounds check
+@if(STAGE_PLACE)
+@group(0) @binding(constants::VERTEX_BUFFER) var<storage, read> vertices: array<vec4<f32>>;
+@if(STAGE_PLACE)
+@group(0) @binding(constants::INDEX_BUFFER) var<storage, read> indices: array<u32>;
+@if(STAGE_PLACE)
+@group(0) @binding(constants::META_BUFFER) var<storage, read> strand_metadata: array<StrandMeta>;
+@if(STAGE_PLACE)
+@group(0) @binding(constants::CURRENT_TILE_WRITE_INDICES) var<storage, read_write> current_tile_write_indices_buffer: array<atomic<u32>>;
+@if(STAGE_PLACE)
+@group(0) @binding(constants::FROXEL_TILE_BUFFER) var<storage, read_write> packed_segments_buffer: array<SegmentRef>; // Write-only effectively
+@if(STAGE_PLACE)
+@group(0) @binding(constants::FROXEL_CONFIG) var<uniform> config: FroxelConfig;
+@if(STAGE_PLACE)
+@group(0) @binding(constants::VIEW_UNIFORM) var<uniform> view: View;
+@if(STAGE_PLACE)
+@group(0) @binding(constants::LIGHT_UNIFORM) var<uniform> lights: types::Lights;
+@if(STAGE_PLACE)
+@group(0) @binding(constants::GEO_BUFFER) var<storage, read> geos: array<StrandGeo>; // Has AABB for bounds check
 
+@if(STAGE_PLACE)
 @compute @workgroup_size(64, 1, 1)
 fn place_strands(@builtin(global_invocation_id) id: vec3<u32>) {
     let strand_idx = id.x;
@@ -774,29 +764,37 @@ fn place_strands(@builtin(global_invocation_id) id: vec3<u32>) {
     let sample_threshold = hash_to_unit_float(strand_hash);
     var mode = MODE;
 
-    #ifdef SHADOWS
+        @if(SHADOWS)
         mode = 0u; // TODO: use analytical splines for shadows
+        @if(SHADOWS)
         let light: types::DirectionalLight = lights.directional_lights[LIGHT_INDEX];
+        @if(SHADOWS)
         let cascade = light.cascades[0]; // TODO: select cascade based on distance
+        @if(SHADOWS)
         let clip_from_world = cascade.clip_from_world;
+        @if(SHADOWS)
         let aabb_clip = find_clip_bounds(clip_from_world, aabb.min, aabb.max);
         // culling
         // if stochastic_cull_light(aabb_clip, sample_threshold) {
         //     return;
         // }
+        @if(SHADOWS)
         if stochastic_cull_camera(view, aabb, sample_threshold) {
             return;
         }
+        @if(SHADOWS)
         let aabb_znear_zfar = vec2<f32>(aabb_clip[0].z, aabb_clip[1].z);
-    #else
+        @if(!SHADOWS)
         let clip_from_world = view.unjittered_clip_from_world;
         // culling
+        @if(!SHADOWS)
         if stochastic_cull_camera(view, aabb, sample_threshold) {
             return;
         }
+        @if(!SHADOWS)
         let aabb_clip = find_clip_bounds(clip_from_world, aabb.min, aabb.max);
+        @if(!SHADOWS)
         let aabb_znear_zfar = vec2<f32>(aabb_clip[0].z, aabb_clip[1].z);
-    #endif
 
     let strand_meta = strand_metadata[strand_idx];
     let num_vertices_in_strand = strand_meta.count;
@@ -811,13 +809,14 @@ fn place_strands(@builtin(global_invocation_id) id: vec3<u32>) {
             let p1_world = vertices[indices[start_vertex_offset]];
             let p2_world = vertices[indices[start_vertex_offset + 1]];
 
-            #ifdef SHADOWS
+                @if(SHADOWS)
                 var p1 = world_to_screen_aabbnorm(p1_world, clip_from_world, f32(config.screen_width), f32(config.screen_height), aabb_clip);
+                @if(SHADOWS)
                 var p2 = world_to_screen_aabbnorm(p2_world, clip_from_world, f32(config.screen_width), f32(config.screen_height), aabb_clip);
-            #else
+                @if(!SHADOWS)
                 var p1 = world_to_screen(p1_world, clip_from_world, f32(config.screen_width), f32(config.screen_height), aabb_znear_zfar);
+                @if(!SHADOWS)
                 var p2 = world_to_screen(p2_world, clip_from_world, f32(config.screen_width), f32(config.screen_height), aabb_znear_zfar);
-            #endif
 
             if num_vertices_in_strand == 2 {
                 // If there are only two vertices, we can just trace a line segment
@@ -837,11 +836,10 @@ fn place_strands(@builtin(global_invocation_id) id: vec3<u32>) {
                 let p2_idx = start_vertex_offset + i;
                 let p3_world = vertices[indices[p2_idx + 1u]];
 
-                #ifdef SHADOWS
+                    @if(SHADOWS)
                     var p3 = world_to_screen_aabbnorm(p3_world, clip_from_world, f32(config.screen_width), f32(config.screen_height), aabb_clip);
-                #else
+                    @if(!SHADOWS)
                     p3 = world_to_screen(p3_world, clip_from_world, f32(config.screen_width), f32(config.screen_height), aabb_znear_zfar);
-                #endif
 
                 let segment_ref = SegmentRef(strand_idx, p2_idx - 1u);
                 trace_segment_through_froxels_analytical(p0, p1, p2, p3, alpha, segment_ref, config);
@@ -857,21 +855,19 @@ fn place_strands(@builtin(global_invocation_id) id: vec3<u32>) {
         default: {
             var prev_vtx = vertices[indices[start_vertex_offset]];
 
-            #ifdef SHADOWS
+                @if(SHADOWS)
                 var prev_screen_pos = world_to_screen_aabbnorm(prev_vtx, clip_from_world, f32(config.screen_width), f32(config.screen_height), aabb_clip);
-            #else
+                @if(!SHADOWS)
                 var prev_screen_pos = world_to_screen(prev_vtx, clip_from_world, f32(config.screen_width), f32(config.screen_height), aabb_znear_zfar);
-            #endif
 
             for (var i = 1u; i < num_vertices_in_strand; i = i + 1u) {
                 let current_vtx_idx = indices[start_vertex_offset + i];
                 let current_vtx = vertices[current_vtx_idx];
 
-                #ifdef SHADOWS
+                    @if(SHADOWS)
                     var current_screen_pos = world_to_screen_aabbnorm(current_vtx, clip_from_world, f32(config.screen_width), f32(config.screen_height), aabb_clip);
-                #else
+                    @if(!SHADOWS)
                     let current_screen_pos = world_to_screen(current_vtx, clip_from_world, f32(config.screen_width), f32(config.screen_height), aabb_znear_zfar);
-                #endif
 
                 // Define SegmentRef - How is segment_start_idx used?
                 // Option 1: Index into index buffer
@@ -884,4 +880,3 @@ fn place_strands(@builtin(global_invocation_id) id: vec3<u32>) {
     }
 }
 
-#endif // STAGE_PLACE

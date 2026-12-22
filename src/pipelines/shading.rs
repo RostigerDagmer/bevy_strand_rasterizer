@@ -16,10 +16,7 @@ use bevy::{
     },
     shader::ShaderDefVal,
 };
-use bevy_gpu_paging_allocator::{
-    BindGroupBuilder, GpuPagingAllocator, PAGING_BUFFER_GROUP, PAGING_TABLE_GROUP,
-    compose_pipeline_layout,
-};
+use bevy_gpu_paging_allocator::{PAGING_BUFFER_GROUP, PAGING_TABLE_GROUP, compose_pipeline_layout};
 use bevy_vsms::{allocator::VirtualSurfaceRuntime, api::VirtualSurfaceKind};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
@@ -191,12 +188,12 @@ impl FromWorld for StrandShadingPipeline {
 
 pub fn update_strand_shading_pipeline(
     mut pipeline: ResMut<StrandShadingPipeline>,
-    allocator: Res<GpuPagingAllocator>,
+    allocator: Res<crate::StrandBindings>,
     vsms_runtime: Res<VirtualSurfaceRuntime>,
     shader_loader: Res<AssetServer>,
     pipeline_cache: Res<PipelineCache>,
 ) {
-    let current_state = allocator.bindgroups_epoch;
+    let current_state = allocator.layout_epoch;
     let Some(opacity_pool_binding) = vsms_runtime
         .pool_bindings
         .get(&VirtualSurfaceKind::Opacity3D)
@@ -219,20 +216,9 @@ pub fn update_strand_shading_pipeline(
         return;
     }
 
-    if allocator.buffer_bind_group_layout.is_none()
-        || allocator.pagetable_bind_group_layout.is_none()
-    {
+    let Some((buffer_layout, table_layout)) = allocator.layouts() else {
         return;
-    }
-    let allocator_layout_entries = allocator.layout_entries();
-    let buffer_layout = BindGroupLayoutDescriptor::new(
-        "gpu_paging_allocator_buffer_layout",
-        &allocator_layout_entries.pools,
-    );
-    let table_layout = BindGroupLayoutDescriptor::new(
-        "gpu_paging_allocator_table_layout",
-        &allocator_layout_entries.page_tables,
-    );
+    };
     let opacity_pool_layout = opacity_pool_binding.layout_descriptor.clone();
     let depth_pool_layout = depth_pool_binding.layout_descriptor.clone();
 
@@ -308,9 +294,10 @@ pub fn update_strand_shading_pipeline(
         }
     };
 
-    let shader = shader_loader.load(crate::plugin::embedded_shader_path("strand_shading.wgsl"));
+    let shader = shader_loader.load(crate::plugin::embedded_shader_path("strand_shading.wesl"));
     pipeline.shading_pipeline = Some(pipeline_cache.queue_compute_pipeline(
         ComputePipelineDescriptor {
+            constants: Default::default(),
             label: Some("strand_shading_pipeline".into()),
             layout,
             shader,
@@ -473,7 +460,7 @@ pub fn run_shading_pass(
     pipeline: &StrandShadingPipeline,
     prepass_resources: &StrandPrepassResources,
     resources: &StrandShadingResources,
-    allocator: &GpuPagingAllocator,
+    allocator: &crate::StrandBindings,
     bind_group: &BindGroup,
     opacity_pool_bind_group: &BindGroup,
     depth_pool_bind_group: &BindGroup,

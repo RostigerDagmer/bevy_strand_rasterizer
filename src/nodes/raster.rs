@@ -1,3 +1,4 @@
+use crate::StrandBindings;
 use bevy::{
     ecs::world::World,
     log::*,
@@ -9,7 +10,6 @@ use bevy::{
         view::{ViewUniformOffset, ViewUniforms},
     },
 };
-use bevy_gpu_paging_allocator::GpuPagingAllocator;
 use bevy_vsms::{allocator::VirtualSurfaceRuntime, api::VirtualSurfaceKind};
 
 use crate::pipelines::{
@@ -40,7 +40,7 @@ pub fn strand_rasterizer_pass(
     // let shadow_pipeline = world.resource::<StrandShadowPipeline>();
     let raster_pipeline = world.resource::<StrandRasterizerPipeline>();
     let shadow_pipeline = world.resource::<StrandShadowPipeline>();
-    let allocator = world.resource::<GpuPagingAllocator>();
+    let allocator = world.resource::<StrandBindings>();
     let vsms_runtime = world.resource::<VirtualSurfaceRuntime>();
     let prepass_resources = world.resource::<StrandPrepassResources>();
     let shading_resources = world.resource::<StrandShadingResources>();
@@ -157,7 +157,7 @@ pub fn strand_rasterizer_pass(
     else {
         return;
     };
-    info!("Running raster pass");
+    trace!("Running raster pass");
     run_raster_pass(
         &mut render_context,
         pipeline_cache,
@@ -175,5 +175,5 @@ pub fn strand_rasterizer_pass(
         &raster_group_offsets,
         invocation_dims.dispatch_size,
     );
-    info!("Finished raster pass");
+    trace!("Finished raster pass");
 }

@@ -1,8 +1,8 @@
 
-#import "embedded://strand_software_rasterizer/shaders/task_contract.wgsl"::{
+import strand_software_rasterizer::shaders::task_contract::{
     FinePrepassTask,
     BinningTask,
-}
+};
 
 struct FinePrepassQueue {
     head: atomic<u32>,

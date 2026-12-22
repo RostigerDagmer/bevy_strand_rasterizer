@@ -50,6 +50,7 @@ impl Default for ComputeInvocationDims {
 }
 
 #[derive(Clone, Copy, Debug, Resource, Reflect, ExtractResource)]
+#[extract_app(bevy::render::RenderApp)]
 pub struct TileDebugSettings {
     pub enabled: bool,
     pub gain: f32,
@@ -67,6 +68,7 @@ impl Default for TileDebugSettings {
 }
 
 #[derive(Clone, Copy, Debug, Resource, Reflect, ExtractResource)]
+#[extract_app(bevy::render::RenderApp)]
 pub struct StochasticCullSettings {
     pub enabled: bool,
     pub target_strands_per_pixel: f32,
@@ -78,12 +80,14 @@ pub struct StochasticCullSettings {
 ///
 /// The counters add atomics to the binning pass and are therefore disabled by default.
 #[derive(Clone, Copy, Debug, Default, Resource, Reflect, ExtractResource)]
+#[extract_app(bevy::render::RenderApp)]
 pub struct PrepassTelemetrySettings {
     pub enabled: bool,
 }
 
 /// Selects the implementation used to construct fine-cell segment-reference ranges.
 #[derive(Clone, Copy, Debug, Default, Resource, Reflect, ExtractResource, PartialEq, Eq)]
+#[extract_app(bevy::render::RenderApp)]
 pub enum FineBinningBackend {
     /// Segment-owned count/prefix/fill traversal retained as the A/B reference.
     #[default]

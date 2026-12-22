@@ -1,10 +1,10 @@
 use bevy::{
     core_pipeline::{
         core_3d::main_opaque_pass_3d,
+        prepass::ViewPrepassTextures,
         schedule::{Core3d, Core3dSystems},
         tonemapping::tonemapping,
     },
-    math::bounding::Aabb3d,
     pbr::ExtractedDirectionalLight,
     platform::collections::HashMap,
     prelude::*,
@@ -13,13 +13,13 @@ use bevy::{
         extract_component::ExtractComponentPlugin,
         extract_resource::ExtractResourcePlugin,
         render_asset::RenderAssets,
-        render_resource::Buffer,
-        renderer::{RenderDevice, RenderQueue},
-        view::ExtractedView,
+        render_resource::PipelineCache,
+        renderer::{CurrentView, RenderDevice, RenderQueue},
+        view::{ExtractedView, ViewTarget},
     },
     shader::load_shader_library,
+    shape::Aabb3d,
     transform::TransformSystems,
-    window::WindowResized,
 };
 use bevy_vsms::{
     allocator::VirtualSurfaceRuntime,
@@ -75,25 +75,25 @@ pub(crate) fn embedded_shader_path(shader: &str) -> String {
 }
 
 fn load_strand_shader_libraries(app: &mut App) {
-    load_shader_library!(app, "shaders/allocator_debug_noop.wgsl");
-    load_shader_library!(app, "shaders/common.wgsl");
-    load_shader_library!(app, "shaders/opaque_depth_reduce.wgsl");
-    load_shader_library!(app, "shaders/pool.wgsl");
-    load_shader_library!(app, "shaders/prefix_sum.wgsl");
-    load_shader_library!(app, "shaders/queues.wgsl");
-    load_shader_library!(app, "shaders/shading_LUTs.wgsl");
-    load_shader_library!(app, "shaders/shadow_dom_stampback.wgsl");
-    load_shader_library!(app, "shaders/spline.wgsl");
-    load_shader_library!(app, "shaders/strand_binning.wgsl");
-    load_shader_library!(app, "shaders/strand_binning_queue.wgsl");
-    load_shader_library!(app, "shaders/strand_composite.wgsl");
-    load_shader_library!(app, "shaders/strand_prepass.wgsl");
-    load_shader_library!(app, "shaders/strand_rasterizer.wgsl");
-    load_shader_library!(app, "shaders/strand_rasterizer_.wgsl");
-    load_shader_library!(app, "shaders/strand_shading.wgsl");
-    load_shader_library!(app, "shaders/strand_tile_debug.wgsl");
-    load_shader_library!(app, "shaders/task_contract.wgsl");
-    load_shader_library!(app, "shaders/types.wgsl");
+    load_shader_library!(app, "shaders/allocator_debug_noop.wesl");
+    load_shader_library!(app, "shaders/common.wesl");
+    load_shader_library!(app, "shaders/opaque_depth_reduce.wesl");
+    load_shader_library!(app, "shaders/pool.wesl");
+    load_shader_library!(app, "shaders/prefix_sum.wesl");
+    load_shader_library!(app, "shaders/queues.wesl");
+    load_shader_library!(app, "shaders/shading_LUTs.wesl");
+    load_shader_library!(app, "shaders/shadow_dom_stampback.wesl");
+    load_shader_library!(app, "shaders/spline.wesl");
+    load_shader_library!(app, "shaders/strand_binning.wesl");
+    // strand_binning_queue is an unfinished experiment with no pipeline consumer.
+    load_shader_library!(app, "shaders/strand_composite.wesl");
+    load_shader_library!(app, "shaders/strand_prepass.wesl");
+    load_shader_library!(app, "shaders/strand_rasterizer.wesl");
+    load_shader_library!(app, "shaders/strand_rasterizer_.wesl");
+    load_shader_library!(app, "shaders/strand_shading.wesl");
+    load_shader_library!(app, "shaders/strand_tile_debug.wesl");
+    load_shader_library!(app, "shaders/task_contract.wesl");
+    load_shader_library!(app, "shaders/types.wesl");
 }
 
 fn cap_storage_capacity(
@@ -163,6 +163,19 @@ pub struct StrandRasterizerPlugin;
 
 impl Plugin for StrandRasterizerPlugin {
     fn build(&self, app: &mut App) {
+        PagingBindings::<Self>::register(
+            app,
+            &[
+                SlabKind::Vert,
+                SlabKind::Index,
+                SlabKind::StrandMaterial,
+                SlabKind::StrandGeo,
+                SlabKind::StrandMeta,
+            ],
+        );
+        if !app.is_plugin_added::<bevy_vsms::plugin::BevyVsmsPlugin>() {
+            app.add_plugins(bevy_vsms::plugin::BevyVsmsPlugin);
+        }
         load_strand_shader_libraries(app);
         app.add_plugins((
             ExtractComponentPlugin::<FroxelConfig>::default(),
@@ -186,9 +199,6 @@ impl Plugin for StrandRasterizerPlugin {
             (
                 set_strand_list_geometry,
                 set_cached_strand_geometry,
-                flag_realloc_on_view_change,
-                flag_realloc_on_config_change,
-                flag_realloc_on_tie_change,
                 tie_view_to_froxel_config,
             ),
         );
@@ -210,20 +220,22 @@ impl Plugin for StrandRasterizerPlugin {
         render_app.init_resource::<StrandShadingPipeline>();
         render_app.init_resource::<StrandRasterizerPipeline>();
         render_app.init_resource::<StrandShadowPipeline>();
-        render_app.init_resource::<CompositionPipeline>();
-        render_app.init_resource::<TileDebugPipeline>();
         render_app.add_systems(
             Render,
-            ((
-                use_froxel_buffer,
+            prepare_strand_frame.in_set(RenderSystems::PrepareResources),
+        );
+        render_app.add_systems(
+            Render,
+            (
                 sync_vsms_dom_configs,
                 use_deep_opacity_maps,
                 use_prepass_buffers,
                 update_material_buffer,
-                // use_strand_geometry.after(prepare_view_uniforms),
             )
                 .chain()
-                .in_set(RenderSystems::Prepare),),
+                .run_if(strands_ready)
+                .after(prepare_strand_frame)
+                .in_set(RenderSystems::PrepareResources),
         );
         render_app.add_systems(
             Render,
@@ -235,16 +247,22 @@ impl Plugin for StrandRasterizerPlugin {
                 bind_vsms_dom_targets,
             )
                 .chain()
-                .after(RenderSystems::PrepareBindGroups),
+                .run_if(strands_ready)
+                .after(RenderSystems::PrepareBindGroups)
+                .before(RenderSystems::Render),
         );
         render_app.add_systems(
             Core3d,
             (
                 (
                     nodes::prepass::work_preparation_pass,
-                    nodes::shadows::strand_shadow_rasterizer_pass,
-                    nodes::shading::strand_shading_pass,
-                    nodes::raster::strand_rasterizer_pass,
+                    (
+                        nodes::shadows::strand_shadow_rasterizer_pass,
+                        nodes::shading::strand_shading_pass,
+                        nodes::raster::strand_rasterizer_pass,
+                    )
+                        .chain()
+                        .run_if(strand_outputs_ready),
                 )
                     .chain()
                     .before(main_opaque_pass_3d)
@@ -254,15 +272,23 @@ impl Plugin for StrandRasterizerPlugin {
                     nodes::debug::tile_debug_pass,
                 )
                     .chain()
+                    .run_if(strand_outputs_ready)
                     .before(tonemapping)
                     .in_set(Core3dSystems::PostProcess),
-            ),
+            )
+                .run_if(strand_view),
         );
     }
 }
 
 fn use_prepass_buffers(
-    geometry_query: Query<(Entity, &StrandGeometry, Option<&StrandInstanceTransform>)>,
+    geometry_query: Query<(
+        Entity,
+        &StrandGeometry,
+        Option<&StrandInstanceTransform>,
+        &StrandMaterial,
+    )>,
+    backend: Res<FineBinningBackend>,
     light_frusta_query: Query<(Entity, &ExtractedDirectionalLight)>,
     view_query: Query<(Entity, &ExtractedView), Without<ExtractedDirectionalLight>>,
     storage_buffers: Res<RenderAssets<GpuVirtualShaderStorageBuffer>>,
@@ -282,8 +308,8 @@ fn use_prepass_buffers(
     let mut instances = Vec::new();
     let mut strand_world_centers = Vec::new();
     let mut sorted_geometry: Vec<_> = geometry_query.iter().collect();
-    sorted_geometry.sort_by_key(|(entity, _, _)| entity.index());
-    for (_entity, geom, transform) in sorted_geometry {
+    sorted_geometry.sort_by_key(|(entity, ..)| entity.index());
+    for (_entity, geom, transform, material) in sorted_geometry {
         let Some(table_ids) = strand_asset_table_ids(geom, &storage_buffers) else {
             continue;
         };
@@ -300,8 +326,11 @@ fn use_prepass_buffers(
             meta_id: table_ids.meta_id,
             geo_id: table_ids.geo_id,
             material_id: table_ids.material_id,
-            pad0: 0,
-            pad1: 0,
+            min_radius_pixels: material.min_radius_pixels.max(1e-4),
+            max_radius_pixels: material
+                .max_radius_pixels
+                .max(material.min_radius_pixels)
+                .max(1e-4),
             pad2: 0,
             world_from_local: transform.world_from_local,
             local_from_world: transform.local_from_world,
@@ -544,9 +573,12 @@ fn use_prepass_buffers(
         std::mem::size_of::<FineSegRef>() as u64,
         max_storage_binding_bytes,
     );
-    // Every accepted fine reference comes from one page candidate. Reuse the larger fine-reference
-    // budget as a conservative transient CSR capacity during the A/B implementation.
-    let page_candidate_capacity = fine_seg_ref_capacity;
+    // CSR carries one owner index per accepted reference. Segment scatter
+    // shares the bind group layout but only needs a valid placeholder binding.
+    let page_candidate_capacity = match *backend {
+        FineBinningBackend::SegmentScatter => 1,
+        FineBinningBackend::PageCsr => fine_seg_ref_capacity,
+    };
     let requested_raster_work_capacity = binning_capacity
         .saturating_mul(2)
         .next_power_of_two()
@@ -615,7 +647,6 @@ fn use_prepass_buffers(
         || prepass_resources.coarse_range_queue.is_none()
         || prepass_resources.coarse_interval_heads.is_none()
         || prepass_resources.coarse_interval_refs.is_none()
-        || prepass_resources.coarse_range_lookup.is_none()
         || prepass_resources.coarse_count_page_table.is_none()
         || prepass_resources.coarse_count_pages.is_none()
         || prepass_resources.fine_page_meta.is_none()
@@ -742,6 +773,9 @@ fn use_prepass_buffers(
             (instance_capacity as u64) * (4 * std::mem::size_of::<u32>() as u64);
         let froxel_bucket_heads_bytes =
             (froxel_bucket_capacity as u64) * (std::mem::size_of::<u32>() as u64);
+        // Before work emission the same storage holds 12-byte TileOwner records.
+        // Match the fine reference budget (4 per segment) with 2 x 32-byte
+        // RasterWorkItems per segment, subject to the device binding limit.
         let raster_work_queue_bytes = (QUEUE_HEADER_WORDS * std::mem::size_of::<u32>()) as u64
             + (raster_work_capacity as u64) * (std::mem::size_of::<RasterWorkItem>() as u64);
         let camera_raster_tile_run_queue_bytes = (QUEUE_HEADER_WORDS * std::mem::size_of::<u32>())
@@ -776,8 +810,6 @@ fn use_prepass_buffers(
         let coarse_interval_refs_bytes = std::mem::size_of::<u32>() as u64
             + (coarse_interval_ref_capacity as u64)
                 * (std::mem::size_of::<GpuCoarseIntervalRef>() as u64);
-        let coarse_range_lookup_bytes =
-            (coarse_range_capacity as u64) * std::mem::size_of::<u32>() as u64;
         let coarse_count_page_table_bytes =
             (coarse_count_page_table_capacity as u64) * std::mem::size_of::<u32>() as u64;
         let coarse_count_pages_bytes = std::mem::size_of::<u32>() as u64
@@ -1030,12 +1062,6 @@ fn use_prepass_buffers(
             usage: BufferUsages::STORAGE | BufferUsages::COPY_DST,
             mapped_at_creation: false,
         }));
-        prepass_resources.coarse_range_lookup = Some(device.create_buffer(&BufferDescriptor {
-            label: Some("strand_coarse_range_lookup"),
-            size: coarse_range_lookup_bytes,
-            usage: BufferUsages::STORAGE | BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        }));
         prepass_resources.coarse_count_page_table = Some(device.create_buffer(&BufferDescriptor {
             label: Some("strand_coarse_count_page_table"),
             size: coarse_count_page_table_bytes,
@@ -1154,15 +1180,6 @@ fn use_prepass_buffers(
     if let Some(queue_buf) = &prepass_resources.shading_queue {
         render_queue.write_buffer(queue_buf, 0, bytemuck::cast_slice(&zero_queue_hdr));
     }
-    if let Some(queue_buf) = &prepass_resources.raster_work_queue {
-        render_queue.write_buffer(queue_buf, 0, bytemuck::cast_slice(&zero_queue_hdr));
-    }
-    if let Some(queue_buf) = &prepass_resources.camera_raster_tile_run_queue {
-        render_queue.write_buffer(queue_buf, 0, bytemuck::cast_slice(&zero_queue_hdr));
-    }
-    if let Some(queue_buf) = &prepass_resources.shadow_raster_tile_run_queue {
-        render_queue.write_buffer(queue_buf, 0, bytemuck::cast_slice(&zero_queue_hdr));
-    }
     if let Some(seg_refs) = &prepass_resources.fine_seg_refs {
         render_queue.write_buffer(seg_refs, 0, bytemuck::cast_slice(&[0u32]));
     }
@@ -1188,10 +1205,6 @@ fn use_prepass_buffers(
     if let Some(interval_heads) = &prepass_resources.coarse_interval_heads {
         let invalid_heads = vec![u32::MAX; prepass_resources.coarse_depth_tile_capacity as usize];
         render_queue.write_buffer(interval_heads, 0, bytemuck::cast_slice(&invalid_heads));
-    }
-    if let Some(range_lookup) = &prepass_resources.coarse_range_lookup {
-        let invalid_lookup = vec![u32::MAX; prepass_resources.coarse_range_capacity as usize];
-        render_queue.write_buffer(range_lookup, 0, bytemuck::cast_slice(&invalid_lookup));
     }
     if let Some(frustum_table) = &prepass_resources.frustum_table {
         render_queue.write_buffer(frustum_table, 0, bytemuck::cast_slice(&frustum_descs));
@@ -1526,20 +1539,6 @@ pub fn update_material_buffer(
     }
 }
 
-// Create froxel configuration uniform buffer
-#[repr(C)]
-#[derive(Clone, Copy, Pod, Zeroable)]
-struct GpuFroxelConfigStd140 {
-    screen_width: u32,
-    screen_height: u32,
-    froxel_size_x: u32,
-    froxel_size_y: u32,
-    depth_slices: u32,
-    _pad0: u32,
-    _pad1: u32,
-    _pad2: u32,
-}
-
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable, Default)]
 struct GpuFrustumDesc {
@@ -1592,63 +1591,8 @@ struct GpuCoarseIntervalRef {
     z_max_q: u32,
 }
 
-pub fn create_froxel_config_buffer(device: &RenderDevice, config: &FroxelConfig) -> Buffer {
-    let gpu_cfg = GpuFroxelConfigStd140 {
-        screen_width: config.screen_width,
-        screen_height: config.screen_height,
-        froxel_size_x: config.froxel_size_x,
-        froxel_size_y: config.froxel_size_y,
-        depth_slices: config.depth_slices,
-        _pad0: 0,
-        _pad1: 0,
-        _pad2: 0,
-    };
-    let buffer = device.create_buffer(&BufferDescriptor {
-        label: Some("strand_froxel_config_buffer"),
-        size: std::mem::size_of::<GpuFroxelConfigStd140>() as u64,
-        usage: BufferUsages::UNIFORM | BufferUsages::COPY_DST,
-        mapped_at_creation: true,
-    });
-
-    // Initialize with configuration
-    let mut mapped = buffer.slice(..).get_mapped_range_mut();
-    mapped.copy_from_slice(bytemuck::bytes_of(&gpu_cfg));
-    drop(mapped);
-    buffer.unmap();
-    buffer
-}
-
-fn flag_realloc_on_view_change(
-    mut commands: Commands,
-    cams: Query<Entity, With<TieFroxelsToView>>,
-    mut resize_reader: MessageReader<WindowResized>,
-    // or listen to WindowResized and map to camera(s)
-) {
-    for _ in resize_reader.read() {
-        info!("window changed");
-        for e in &cams {
-            commands.entity(e).insert(NeedsRealloc);
-        }
-    }
-}
-
-fn flag_realloc_on_config_change(mut commands: Commands, q: Query<Entity, Changed<FroxelConfig>>) {
-    for e in &q {
-        commands.entity(e).insert(NeedsRealloc);
-    }
-}
-
-fn flag_realloc_on_tie_change(mut commands: Commands, q: Query<Entity, Changed<TieFroxelsToView>>) {
-    for e in &q {
-        commands.entity(e).insert(NeedsRealloc);
-    }
-}
-
-fn tie_view_to_froxel_config(
-    mut commands: Commands,
-    mut cams: Query<(Entity, &TieFroxelsToView, &Camera, &mut FroxelConfig)>,
-) {
-    for (entity, tie_mode, camera, mut config) in &mut cams {
+fn tie_view_to_froxel_config(mut cams: Query<(&TieFroxelsToView, &Camera, &mut FroxelConfig)>) {
+    for (tie_mode, camera, mut config) in &mut cams {
         let Some(viewport) = camera.physical_viewport_size() else {
             continue;
         };
@@ -1658,7 +1602,6 @@ fn tie_view_to_froxel_config(
         }
         config.screen_width = desired_size.x;
         config.screen_height = desired_size.y;
-        commands.entity(entity).insert(NeedsRealloc);
     }
 }
 
@@ -1687,33 +1630,113 @@ fn froxel_size_from_viewport(viewport: UVec2, tie_mode: TieFroxelsToView) -> UVe
 }
 
 // render world buffer retrieval
-fn use_froxel_buffer(
-    query: Query<
-        (Entity, &FroxelConfig, Option<&ExtractedView>),
-        Or<(Added<FroxelConfig>, With<NeedsRealloc>)>,
-    >,
-    device: Res<RenderDevice>,
-    mut raster_resources: ResMut<StrandRasterizerResources>,
-) {
-    for (entity, config, extracted_view) in query.iter() {
-        let config_buffer = create_froxel_config_buffer(&device, config);
+fn strands_ready(raster: Res<StrandRasterizerResources>) -> bool {
+    raster.output_texture.is_some()
+}
 
-        raster_resources
-            .froxel_config_buffer
-            .insert(entity, config_buffer);
-        raster_resources
-            .frustrum_config
-            .insert(entity, config.clone());
-        if extracted_view.is_some() {
-            let (target_texture, target_view) = recreate_render_target_texture(&device, config);
-            let (depth_texture, depth_view) = recreate_render_target_depth_texture(&device, config);
-            raster_resources.output_texture_resource = Some(target_texture);
-            raster_resources.output_texture = Some(target_view);
-            raster_resources.output_depth_resource = Some(depth_texture);
-            raster_resources.output_depth = Some(depth_view);
+fn strand_view(
+    view: Res<CurrentView>,
+    raster: Res<StrandRasterizerResources>,
+    requests: Res<bevy_vsms::request::VirtualSurfaceRequestBitmapRuntime>,
+    prepass: Res<StrandPrepassPipeline>,
+    cache: Res<PipelineCache>,
+) -> bool {
+    // Prepass produces the requests that make the VSMS pools resident. It
+    // must run before shading and raster pipelines can even be specialized.
+    raster.strand_count.is_some()
+        && raster.frustum_ids.contains_key(&view.0)
+        && requests.metadata_buffer.is_some()
+        && requests.bits_buffer.is_some()
+        && prepass
+            .broad_pipeline
+            .and_then(|id| cache.get_compute_pipeline(id))
+            .is_some()
+}
+
+fn strand_outputs_ready(
+    runtime: Res<VirtualSurfaceRuntime>,
+    shading: Res<StrandShadingPipeline>,
+    rasterizer: Res<StrandRasterizerPipeline>,
+    cache: Res<PipelineCache>,
+) -> bool {
+    // Pipelines survive idle periods. Their textures must be resident again
+    // before even the first composite after reactivation.
+    runtime
+        .pool_bindings
+        .contains_key(&VirtualSurfaceKind::Opacity3D)
+        && runtime
+            .pool_bindings
+            .contains_key(&VirtualSurfaceKind::Depth2DArray)
+        && [shading.shading_pipeline, rasterizer.rasterize_pipeline]
+            .into_iter()
+            .all(|id| id.and_then(|id| cache.get_compute_pipeline(id)).is_some())
+}
+
+// Prepare only once all five virtual allocations of at least one instance
+// are resident. Cameras often predate geometry by hundreds of frames.
+fn prepare_strand_frame(
+    geometry: Query<&StrandGeometry, With<StrandMaterial>>,
+    buffers: Res<RenderAssets<GpuVirtualShaderStorageBuffer>>,
+    cameras: Query<(Entity, &FroxelConfig, &ViewTarget, &ViewPrepassTextures), With<ExtractedView>>,
+    lights: Query<(Entity, &FroxelConfig), With<ExtractedDirectionalLight>>,
+    device: Res<RenderDevice>,
+    mut raster: ResMut<StrandRasterizerResources>,
+    mut prepass: ResMut<StrandPrepassResources>,
+    mut shading: ResMut<StrandShadingResources>,
+    mut shadows: ResMut<StrandShadowResources>,
+    mut commands: Commands,
+) {
+    // Composition and tile debug currently target Rgba16Float and sample depth.
+    let views = cameras.iter().filter(|(_, cfg, target, prepass)| {
+        target.main_texture_format() == wgpu::TextureFormat::Rgba16Float
+            && prepass.depth_only_view().is_some()
+            && cfg.screen_width != 0
+            && cfg.screen_height != 0
+    });
+    let ready = geometry
+        .iter()
+        .any(|g| g.strand_count > 0 && strand_asset_table_ids(g, &buffers).is_some());
+    // The rasterizer shares its output targets across cameras of the same size.
+    let camera = ready
+        .then(|| views.clone().min_by_key(|(e, ..)| e.index()))
+        .flatten();
+    let Some((_, config, _, _)) = camera else {
+        if raster.output_texture.is_some() {
+            for (_, (opacity, depth)) in shadows.dom_vsms_proxies.drain() {
+                commands.entity(opacity).despawn();
+                commands.entity(depth).despawn();
+            }
+            *shadows = default();
+            *raster = default();
+            *prepass = default();
+            *shading = default();
         }
-        debug!("Updated froxel config + render targets");
+        return;
+    };
+
+    let size = UVec2::new(config.screen_width, config.screen_height);
+    if raster.output_size.is_none() {
+        commands.init_resource::<CompositionPipeline>();
+        commands.init_resource::<TileDebugPipeline>();
     }
+    if raster.output_size != Some(size) {
+        let (target_texture, target_view) = recreate_render_target_texture(&device, config);
+        let (depth_texture, depth_view) = recreate_render_target_depth_texture(&device, config);
+        raster.output_texture_resource = Some(target_texture);
+        raster.output_texture = Some(target_view);
+        raster.output_depth_resource = Some(depth_texture);
+        raster.output_depth = Some(depth_view);
+        raster.output_size = Some(size);
+    }
+    raster.frustrum_config.clear();
+    raster
+        .frustrum_config
+        .extend(lights.iter().map(|(e, cfg)| (e, *cfg)));
+    raster
+        .frustrum_config
+        .extend(views.filter_map(|(e, cfg, ..)| {
+            (UVec2::new(cfg.screen_width, cfg.screen_height) == size).then_some((e, *cfg))
+        }));
 }
 
 fn use_deep_opacity_maps(

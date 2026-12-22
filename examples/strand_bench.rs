@@ -47,6 +47,9 @@ struct BenchConfig {
     exit_after_bench: bool,
     width: u32,
     height: u32,
+    distance_scale: f32,
+    strand_shadow_size: u32,
+    density: f32,
     warmup_frames: usize,
     sample_frames: usize,
     telemetry: bool,
@@ -67,6 +70,9 @@ impl Default for BenchConfig {
             exit_after_bench: true,
             width: 1920,
             height: 1080,
+            distance_scale: 1.0,
+            strand_shadow_size: 2048,
+            density: StochasticCullSettings::default().target_strands_per_pixel,
             warmup_frames: 120,
             sample_frames: 300,
             telemetry: true,
@@ -104,6 +110,9 @@ impl BenchConfig {
                 "--asset" => config.asset = Some(value()?),
                 "--width" => config.width = parse_u32(&arg, &value()?)?,
                 "--height" => config.height = parse_u32(&arg, &value()?)?,
+                "--distance-scale" => config.distance_scale = parse_positive(&arg, &value()?)?,
+                "--strand-shadow-size" => config.strand_shadow_size = parse_u32(&arg, &value()?)?,
+                "--density" => config.density = parse_positive(&arg, &value()?)?,
                 "--warmup" => config.warmup_frames = parse_usize(&arg, &value()?)?,
                 "--samples" => config.sample_frames = parse_usize(&arg, &value()?)?,
                 "--no-telemetry" => config.telemetry = false,
@@ -134,7 +143,13 @@ impl BenchConfig {
         }
         if !matches!(
             config.case.as_str(),
-            "squirrel" | "squirrel-body" | "asset" | "clustered-grid" | "length-skew" | "hotspot"
+            "squirrel"
+                | "squirrel-body"
+                | "squirrel-monolithic"
+                | "asset"
+                | "clustered-grid"
+                | "length-skew"
+                | "hotspot"
         ) {
             return Err(format!("unknown benchmark case: {}", config.case));
         }
@@ -144,8 +159,21 @@ impl BenchConfig {
         if config.sample_frames == 0 {
             return Err("--samples must be greater than zero".into());
         }
+        if !(1..=8192).contains(&config.strand_shadow_size) {
+            return Err(
+                "--strand-shadow-size must be within the virtual shadow extent (1..=8192)".into(),
+            );
+        }
         Ok(config)
     }
+}
+
+fn parse_positive(flag: &str, value: &str) -> Result<f32, String> {
+    value
+        .parse::<f32>()
+        .ok()
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .ok_or_else(|| format!("expected a finite positive number for {flag}: {value}"))
 }
 
 fn parse_u32(flag: &str, value: &str) -> Result<u32, String> {
@@ -171,6 +199,7 @@ fn print_help() {
         "strand_bench [OPTIONS]\n\
          \nCases:\n\
            squirrel          all split squirrel strand groups (or monolithic fallback)\n\
+           squirrel-monolithic  same scene with a single group and culling budget\n\
            squirrel-body     the large Body01 real-asset group (default)\n\
            asset             one cache supplied with --asset, relative to assets/\n\
            clustered-grid    many small entity-local clusters in a uniform 3D grid\n\
@@ -182,6 +211,9 @@ fn print_help() {
            --case CASE                  workload preset\n\
            --asset PATH                 cache path relative to assets/ for case asset\n\
            --width N --height N         render resolution (default 1920x1080)\n\
+           --distance-scale X           multiply camera distance to focus (default 1)\n\
+           --strand-shadow-size N       strand light grid side in pixels (default 2048)\n\
+           --density X                  target strands per pixel for both frusta\n\
            --warmup N --samples N       warmup and measured GPU frames\n\
            --no-telemetry               disable prepass counters/readbacks\n\
            --fine-binning BACKEND        segment (default) or page-csr\n\
@@ -272,7 +304,8 @@ fn main() {
                     exit_condition: ExitCondition::DontExit,
                     ..default()
                 })
-                .disable::<WinitPlugin>(),
+                .disable::<WinitPlugin>()
+                .disable::<bevy::audio::AudioPlugin>(),
         )
         .add_plugins(ScheduleRunnerPlugin::run_loop(Duration::ZERO));
     } else {
@@ -299,7 +332,12 @@ fn main() {
         );
     }
 
+    let culling = StochasticCullSettings {
+        target_strands_per_pixel: config.density,
+        ..default()
+    };
     app.insert_resource(config)
+        .insert_resource(culling)
         .insert_resource(PrepassTelemetrySettings {
             enabled: telemetry_enabled,
         })
@@ -328,8 +366,9 @@ fn setup(
     mut images: ResMut<Assets<Image>>,
 ) {
     let expected_geometries = match config.case.as_str() {
-        "squirrel" => spawn_squirrel(&mut commands, &asset_server, false),
-        "squirrel-body" => spawn_squirrel(&mut commands, &asset_server, true),
+        case @ ("squirrel" | "squirrel-body" | "squirrel-monolithic") => {
+            spawn_squirrel(&mut commands, &asset_server, case)
+        }
         "asset" => {
             let path = config.asset.as_ref().unwrap();
             commands.spawn((
@@ -349,12 +388,15 @@ fn setup(
         _ => unreachable!(),
     };
 
-    let camera_transform = match config.case.as_str() {
-        "squirrel" | "squirrel-body" => {
-            Transform::from_xyz(-3.0, 1.0, 0.0).looking_at(Vec3::new(0.0, 2.5, 0.0), Vec3::Y)
+    let (eye, focus) = match config.case.as_str() {
+        "squirrel" | "squirrel-body" | "squirrel-monolithic" => {
+            (Vec3::new(-3.0, 1.0, 0.0), Vec3::new(0.0, 2.5, 0.0))
         }
-        _ => Transform::from_xyz(7.5, 5.5, 9.5).looking_at(Vec3::ZERO, Vec3::Y),
+        _ => (Vec3::new(7.5, 5.5, 9.5), Vec3::ZERO),
     };
+    let camera_transform =
+        Transform::from_translation(focus + (eye - focus) * config.distance_scale)
+            .looking_at(focus, Vec3::Y);
     let camera_target = if config.headless {
         let image = Image::new_target_texture(
             config.width,
@@ -370,6 +412,7 @@ fn setup(
     commands.spawn((
         Name::new("benchmark camera"),
         Camera3d::default(),
+        bevy::camera::Hdr,
         Camera::default(),
         camera_target,
         Projection::from(PerspectiveProjection {
@@ -396,8 +439,8 @@ fn setup(
         },
         Transform::from_rotation(Quat::from_euler(EulerRot::XYZ, -0.8, -0.6, 0.0)),
         FroxelConfig {
-            screen_width: 2048,
-            screen_height: 2048,
+            screen_width: config.strand_shadow_size,
+            screen_height: config.strand_shadow_size,
             depth_slices: 16,
             froxel_size_x: 8,
             froxel_size_y: 8,
@@ -420,10 +463,10 @@ fn setup(
     );
 }
 
-fn spawn_squirrel(commands: &mut Commands, asset_server: &AssetServer, body_only: bool) -> usize {
+fn spawn_squirrel(commands: &mut Commands, asset_server: &AssetServer, case: &str) -> usize {
     let transform =
         Transform::from_translation(Vec3::new(0.0, 2.0, 0.0)).with_scale(Vec3::splat(8.0));
-    if body_only {
+    if case == "squirrel-body" {
         let file = "RedSquirrel_Winter_Hair_Body01.strands";
         commands.spawn((
             Name::new(file),
@@ -446,7 +489,13 @@ fn spawn_squirrel(commands: &mut Commands, asset_server: &AssetServer, body_only
         .filter(|path| path.extension().is_some_and(|ext| ext == "strands"))
         .collect::<Vec<_>>();
     files.sort();
-    if files.is_empty() && Path::new(SQUIRREL_MONOLITHIC).exists() {
+    if case == "squirrel-monolithic"
+        || (files.is_empty() && Path::new(SQUIRREL_MONOLITHIC).exists())
+    {
+        assert!(
+            Path::new(SQUIRREL_MONOLITHIC).exists(),
+            "missing {SQUIRREL_MONOLITHIC}"
+        );
         commands.spawn((
             Name::new("squirrel monolithic strands"),
             StrandCache {
@@ -646,6 +695,7 @@ impl Lcg {
 
 fn collect_benchmark_samples(
     config: Res<BenchConfig>,
+    time: Res<Time<Real>>,
     diagnostics: Res<DiagnosticsStore>,
     adapter: Res<AdapterMetadata>,
     geometries: Query<&StrandGeometry>,
@@ -706,6 +756,11 @@ fn collect_benchmark_samples(
         return;
     }
 
+    state
+        .samples
+        .entry("app_update_ms".into())
+        .or_default()
+        .push(time.delta_secs_f64() * 1000.0);
     let mut telemetry_histogram = [0_u64; 32];
     let mut page_candidates = None;
     let mut active_candidate_pages = None;
@@ -880,6 +935,10 @@ fn make_report(
         "case": config.case,
         "mode": if config.headless { "headless" } else { "display" },
         "resolution": { "width": config.width, "height": config.height },
+        "distance_scale": config.distance_scale,
+        "strand_shadow_size": config.strand_shadow_size,
+        "target_strands_per_pixel": config.density,
+        "app_update_ms": summarize(&samples["app_update_ms"]),
         "warmup_frames": config.warmup_frames,
         "sample_frames": config.sample_frames,
         "telemetry_enabled": config.telemetry,

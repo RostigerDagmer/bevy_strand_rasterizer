@@ -1,9 +1,9 @@
-#import "embedded://strand_software_rasterizer/shaders/types.wgsl"::{
+import strand_software_rasterizer::shaders::types::{
     PushConstants,
-}
+};
 
-const SCAN_THREADS: u32 = #{NUMBER_OF_THREADS_PER_WORKGROUP}; // e.g., 256
-const SCAN_SUBGROUP_THREADS: u32 = #{NUMBER_OF_THREADS_PER_SUBGROUP}; // e.g., 32
+const SCAN_THREADS: u32 = constants::NUMBER_OF_THREADS_PER_WORKGROUP; // e.g., 256
+const SCAN_SUBGROUP_THREADS: u32 = constants::NUMBER_OF_THREADS_PER_SUBGROUP; // e.g., 32
 const SCAN_SUBGROUPS: u32 = SCAN_THREADS / SCAN_SUBGROUP_THREADS; // e.g., 8
 
 // Shared memory for inter-subgroup communication and temporary storage

@@ -1,6 +1,6 @@
 use crate::pipelines::task_contract::{FinePageMeta, FineSegRef};
 use crate::{
-    allocator::GpuPagingAllocator,
+    StrandBindings,
     pipelines::layouts,
     pipelines::task_contract::{BINNING_POOL_CHUNK_SIZE, BINNING_POOL_NUM_HEADS},
     resources::{ComputeInvocationDims, FineBinningBackend},
@@ -23,16 +23,14 @@ use bevy::{
     },
     shader::ShaderDefVal,
 };
-use bevy_gpu_paging_allocator::{
-    BindGroupBuilder, PAGING_BUFFER_GROUP, PAGING_TABLE_GROUP, compose_pipeline_layout,
-};
+use bevy_gpu_paging_allocator::{PAGING_BUFFER_GROUP, PAGING_TABLE_GROUP, compose_pipeline_layout};
 use bevy_vsms::request::VirtualSurfaceRequestBitmapRuntime;
 
 pub const TELEMETRY_HISTOGRAM_BINS: u32 = 32;
 pub const TELEMETRY_HISTOGRAM_OFFSET_WORDS: u32 = 8;
 pub const TELEMETRY_PAGE_COUNTS_OFFSET_WORDS: u32 =
     TELEMETRY_HISTOGRAM_OFFSET_WORDS + TELEMETRY_HISTOGRAM_BINS;
-pub const FRUSTUM_TELEMETRY_STRIDE_WORDS: u32 = 11;
+pub const FRUSTUM_TELEMETRY_STRIDE_WORDS: u32 = 13;
 
 #[derive(Resource, Default)]
 pub struct StrandPrepassResources {
@@ -74,7 +72,6 @@ pub struct StrandPrepassResources {
     pub coarse_range_queue: Option<Buffer>,
     pub coarse_interval_heads: Option<Buffer>,
     pub coarse_interval_refs: Option<Buffer>,
-    pub coarse_range_lookup: Option<Buffer>,
     pub coarse_count_page_table: Option<Buffer>,
     pub coarse_count_pages: Option<Buffer>,
     pub fine_page_meta: Option<Buffer>,
@@ -202,7 +199,6 @@ impl StrandPrepassPipeline {
                 Self::storage_entry(layouts::prepass::COARSE_RANGE_QUEUE, false),
                 Self::storage_entry(layouts::prepass::COARSE_INTERVAL_HEADS, false),
                 Self::storage_entry(layouts::prepass::COARSE_INTERVAL_REFS, false),
-                Self::storage_entry(layouts::prepass::COARSE_RANGE_LOOKUP, false),
                 Self::storage_entry(layouts::prepass::COARSE_COUNT_PAGE_TABLE, false),
                 Self::storage_entry(layouts::prepass::COARSE_COUNT_PAGES, false),
                 Self::storage_entry(layouts::prepass::STRAND_INSTANCES, true),
@@ -282,25 +278,12 @@ impl StrandPrepassPipeline {
 fn queue_prepass_pipeline(
     pipeline_cache: &PipelineCache,
     shader: Handle<Shader>,
-    allocator: &GpuPagingAllocator,
+    allocator: &StrandBindings,
     invocation_dims: &ComputeInvocationDims,
     entry_point: &'static str,
     uses_indirect_args_storage: bool,
 ) -> Option<CachedComputePipelineId> {
-    if allocator.buffer_bind_group_layout.is_none()
-        || allocator.pagetable_bind_group_layout.is_none()
-    {
-        return None;
-    }
-    let allocator_layout_entries = allocator.layout_entries();
-    let buffer_layout = BindGroupLayoutDescriptor::new(
-        "gpu_paging_allocator_buffer_layout",
-        &allocator_layout_entries.pools,
-    );
-    let table_layout = BindGroupLayoutDescriptor::new(
-        "gpu_paging_allocator_table_layout",
-        &allocator_layout_entries.page_tables,
-    );
+    let (buffer_layout, table_layout) = allocator.layouts()?;
     let bind_group_layout = StrandPrepassPipeline::bind_group_layout_descriptor();
 
     let mut shader_defs = vec![layouts::prepass::shader_defs(), allocator.shader_defs()].concat();
@@ -389,6 +372,7 @@ fn queue_prepass_pipeline(
 
     Some(
         pipeline_cache.queue_compute_pipeline(ComputePipelineDescriptor {
+            constants: Default::default(),
             label: Some("strand_prepass_pipeline".into()),
             layout,
             shader,
@@ -499,7 +483,6 @@ pub fn create_prepass_bind_groups(
     let coarse_range_queue = resources.coarse_range_queue.as_ref().ok_or(())?;
     let coarse_interval_heads = resources.coarse_interval_heads.as_ref().ok_or(())?;
     let coarse_interval_refs = resources.coarse_interval_refs.as_ref().ok_or(())?;
-    let coarse_range_lookup = resources.coarse_range_lookup.as_ref().ok_or(())?;
     let coarse_count_page_table = resources.coarse_count_page_table.as_ref().ok_or(())?;
     let coarse_count_pages = resources.coarse_count_pages.as_ref().ok_or(())?;
     let strand_instances = resources.strand_instances.as_ref().ok_or(())?;
@@ -612,10 +595,6 @@ pub fn create_prepass_bind_groups(
                 BindGroupEntry {
                     binding: layouts::prepass::COARSE_INTERVAL_REFS,
                     resource: coarse_interval_refs.as_entire_binding(),
-                },
-                BindGroupEntry {
-                    binding: layouts::prepass::COARSE_RANGE_LOOKUP,
-                    resource: coarse_range_lookup.as_entire_binding(),
                 },
                 BindGroupEntry {
                     binding: layouts::prepass::COARSE_COUNT_PAGE_TABLE,
@@ -754,7 +733,7 @@ pub fn create_depth_reduce_bind_group(
     resources: &StrandPrepassResources,
     view_prepass_textures: &ViewPrepassTextures,
 ) -> Result<BindGroup, ()> {
-    let depth_view = view_prepass_textures.depth_view().ok_or(())?;
+    let depth_view = view_prepass_textures.depth_only_view().ok_or(())?;
     let frustum_table = resources.frustum_table.as_ref().ok_or(())?;
     let opaque_fine_depth_tiles = resources.opaque_fine_depth_tiles.as_ref().ok_or(())?;
     Ok(device.create_bind_group(
@@ -819,7 +798,7 @@ pub fn run_prepass(
     render_context: &mut RenderContext,
     pipeline_cache: &PipelineCache,
     pipeline: &StrandPrepassPipeline,
-    allocator: &GpuPagingAllocator,
+    allocator: &StrandBindings,
     settings: &ComputeInvocationDims,
     cull_settings: &crate::resources::StochasticCullSettings,
     bind_group: &BindGroup,
@@ -863,6 +842,7 @@ pub fn run_prepass(
         return;
     };
 
+    let clear_span = diagnostics.time_span(encoder, "strand_prepass/clear");
     encoder.clear_buffer(coarse_depth_lut, 0, None);
     encoder.clear_buffer(coarse_count_page_table, 0, None);
     encoder.clear_buffer(coarse_count_pages, 0, None);
@@ -880,6 +860,7 @@ pub fn run_prepass(
     }
     let _ = fine_cell_write_cursors;
     encoder.clear_buffer(fine_seg_refs, 0, Some(4));
+    clear_span.end(encoder);
 
     let Some(broad_pipeline_id) = pipeline.broad_pipeline else {
         warn!("Broad prepass pipeline id not ready yet");
@@ -1227,6 +1208,22 @@ pub fn run_prepass(
     let span = diagnostics.time_span(&mut pass, "strand_prepass/mark_count_pages");
     pass.dispatch_workgroups_indirect(indirect_args, 0);
     span.end(&mut pass);
+    // Ownership is computed once. Remaining scatter passes consume exactly
+    // this compact list, including any neighbors reached by the hair radius.
+    let owner_dispatch = PushConstants {
+        scan_load_base: 1,
+        ..pushconstants
+    };
+    pass.set_pipeline(finalize_binning_pipeline);
+    pass.set_immediates(0, bytemuck::bytes_of(&owner_dispatch));
+    pass.set_bind_group(
+        layouts::prepass::INDIRECT_ARGS_GROUP,
+        indirect_args_bind_group,
+        &[],
+    );
+    let span = diagnostics.time_span(&mut pass, "strand_prepass/finalize_owner_dispatch");
+    pass.dispatch_workgroups(1, 1, 1);
+    span.end(&mut pass);
     let coarse_count_page_table_capacity =
         coarse_depth_tile_capacity.saturating_mul(crate::plugin::COARSE_DEPTH_SLICES);
     let allocate_count_pages_pushconstants = PushConstants {
@@ -1378,6 +1375,8 @@ pub fn run_prepass(
             ("raster_load", 8),
             ("max_page_candidates", 9),
             ("max_raster_load", 10),
+            ("xy_tile_bound", 11),
+            ("nonempty_cells", 12),
         ];
         let frustum_base =
             u64::from(TELEMETRY_PAGE_COUNTS_OFFSET_WORDS + coarse_count_page_capacity);
@@ -1402,22 +1401,20 @@ pub fn update_strand_prepass_pipeline(
     dims: Res<ComputeInvocationDims>,
     mut last_state: Local<Option<(ComputeInvocationDims, u64)>>,
     shader_loader: Res<AssetServer>,
-    allocator: Res<GpuPagingAllocator>,
+    allocator: Res<StrandBindings>,
 ) {
-    let current_state = (*dims, allocator.bindgroups_epoch);
+    let current_state = (*dims, allocator.layout_epoch);
     if last_state.as_ref() == Some(&current_state) {
         return;
     }
 
-    if allocator.buffer_bind_group_layout.is_none()
-        || allocator.pagetable_bind_group_layout.is_none()
-    {
+    if allocator.buffer_bind_group.is_none() {
         return;
     }
 
     *last_state = Some(current_state);
 
-    let prepass_shader_path = crate::plugin::embedded_shader_path("strand_prepass.wgsl");
+    let prepass_shader_path = crate::plugin::embedded_shader_path("strand_prepass.wesl");
     let broad_shader = shader_loader.load(prepass_shader_path.clone());
     let broad_strand_shader = shader_loader.load(prepass_shader_path.clone());
     let finalize_shader = shader_loader.load(prepass_shader_path.clone());
@@ -1442,7 +1439,7 @@ pub fn update_strand_prepass_pipeline(
     let emit_raster_work_shader = shader_loader.load(prepass_shader_path.clone());
     let finalize_raster_dispatch_shader = shader_loader.load(prepass_shader_path);
     let depth_reduce_shader = shader_loader.load(crate::plugin::embedded_shader_path(
-        "opaque_depth_reduce.wgsl",
+        "opaque_depth_reduce.wesl",
     ));
 
     let Some(broad_pipeline_id) = queue_prepass_pipeline(
@@ -1679,6 +1676,7 @@ pub fn update_strand_prepass_pipeline(
     };
     let depth_reduce_pipeline_id =
         pipeline_cache.queue_compute_pipeline(ComputePipelineDescriptor {
+            constants: Default::default(),
             label: Some("strand_depth_reduce_pipeline".into()),
             layout: vec![StrandPrepassPipeline::depth_reduce_bind_group_layout_descriptor()],
             shader: depth_reduce_shader,

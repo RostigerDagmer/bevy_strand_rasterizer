@@ -400,7 +400,7 @@ fn min_root_above(roots: vec3<f32>, t: f32) -> vec3<f32> {
     let sentinel = 1e38;
     let larger = roots > vec3(t);
     let limit = roots < vec3(1.0);
-    let mask = larger && limit;
+    let mask = larger & limit;
     let maxxed = select(roots, vec3(sentinel), mask);
     return maxxed;
 }

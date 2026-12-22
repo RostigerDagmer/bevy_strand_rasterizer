@@ -1,8 +1,8 @@
-#import bevy_render::view::View
-#import bevy_render::mesh::mesh_bindings::Instance // If needed for transforms
-#import bevy_pbr::mesh_view_types as types
-#import "embedded://strand_software_rasterizer/shaders/common.wgsl"::{ find_clip_bounds, world_to_screen, world_to_screen_aabbnorm, screen_to_world, calculate_froxel_index, wang_hash, hash_to_unit_float, canonical_min, canonical_min_mask}
-#import "embedded://strand_software_rasterizer/shaders/spline.wgsl"::{
+import bevy_render::view::View;
+
+import bevy_pbr::render::mesh_view_types as types;
+import strand_software_rasterizer::shaders::common::{ find_clip_bounds, world_to_screen, world_to_screen_aabbnorm, screen_to_world, calculate_froxel_index, wang_hash, hash_to_unit_float, canonical_min, canonical_min_mask};
+import strand_software_rasterizer::shaders::spline::{
     solve_cubic_3d,
     catmull_rom_t,
     catmull_rom_T_a,
@@ -13,20 +13,20 @@
     catmull_rom_coefficients_3d,
     catmull_rom_spline_roots_3d,
     spline_derivative_at,
-    min_root_above }
+    min_root_above };
 
 // --- Structures ---
 
-#import "embedded://strand_software_rasterizer/shaders/types.wgsl"::{
+import strand_software_rasterizer::shaders::types::{
     Aabb,
     FroxelConfig,
     SegmentRef,
     StrandGeo,
     StrandMeta,
     PushConstants,
-}
+};
 
-#import "embedded://strand_software_rasterizer/shaders/prefix_sum.wgsl"::{
+import strand_software_rasterizer::shaders::prefix_sum::{
     get_scan_workgroup_index,
     workgroup_inclusive_scan_blelloch,
     workgroup_exclusive_scan,
@@ -35,9 +35,9 @@
     SCAN_SUBGROUPS,
     subgroup_partials,
     wg_scan_storage
-}
+};
 
-#import "embedded://strand_software_rasterizer/shaders/task_contract.wgsl"::{
+import strand_software_rasterizer::shaders::task_contract::{
     BINNING_NUM_LEVELS,
     BinningTask,
     RasterWorkItem,
@@ -45,7 +45,7 @@
     unpack_binning_shadow,
     unpack_binning_frustum,
     pack_binning_field,
-}
+};
 
 // -----------------------------------------------------------------------------
 // STATUS: queue-based hierarchical binning (WIP / design stub)
@@ -107,7 +107,7 @@ fn pull_chunk(task_hash: u32, local_id: u32, size: u32) -> u32 {
     let pool_address: u32 = alloc(task_hash % N_HEADS, size);
     // atomicStore(&wg_chunks[local_id], pool_address);
     wg_chunks[local_id] = pool_address;
-    return pool_address
+    return pool_address;
 }
 
 fn get_chunk(task_hash: u32, local_id: u32, size: u32) -> Chunk {
@@ -229,12 +229,12 @@ fn trace_segment_through_froxels(task: BinningTask, p0: vec3<f32>, p1: vec3<f32>
 
                     let task = BinningTask(
                         froxel_id,
-                        task.chunk_id,
+                        task.material_idx,
                         task.seg_idx,
                         repacked
-                    )
+                    );
                     // 
-                    chunk.items[count] = seg_idx,
+                    chunk.items[count] = seg_idx;
                     chunk.count = chunk.count + 1u;
                 }
             }
@@ -305,14 +305,14 @@ fn nearest_pow2(n: f32) -> f32 {
     return pow(2.0, round(log2(n)));
 }
 
-@group(0) @binding(#VERTEX_BUFFER) var<storage, read> vertices: array<vec4<f32>>;
-@group(0) @binding(#INDEX_BUFFER) var<storage, read> indices: array<u32>;
-@group(0) @binding(#META_BUFFER) var<storage, read> strand_metadata: array<StrandMeta>; // Use meta buffer
-@group(0) @binding(#TILE_COUNTS_BUFFER) var<storage, read_write> tile_counts_buffer: array<atomic<u32>>;
-@group(0) @binding(#FROXEL_CONFIG) var<uniform> config: FroxelConfig;
-@group(0) @binding(#VIEW_UNIFORM) var<uniform> view: View; // Or ViewUniform
-@group(0) @binding(#LIGHT_UNIFORM) var<uniform> lights: types::Lights;
-@group(0) @binding(#GEO_BUFFER) var<storage, read> geos: array<StrandGeo>; // Has AABB for bounds check
+@group(0) @binding(constants::VERTEX_BUFFER) var<storage, read> vertices: array<vec4<f32>>;
+@group(0) @binding(constants::INDEX_BUFFER) var<storage, read> indices: array<u32>;
+@group(0) @binding(constants::META_BUFFER) var<storage, read> strand_metadata: array<StrandMeta>; // Use meta buffer
+@group(0) @binding(constants::TILE_COUNTS_BUFFER) var<storage, read_write> tile_counts_buffer: array<atomic<u32>>;
+@group(0) @binding(constants::FROXEL_CONFIG) var<uniform> config: FroxelConfig;
+@group(0) @binding(constants::VIEW_UNIFORM) var<uniform> view: View; // Or ViewUniform
+@group(0) @binding(constants::LIGHT_UNIFORM) var<uniform> lights: types::Lights;
+@group(0) @binding(constants::GEO_BUFFER) var<storage, read> geos: array<StrandGeo>; // Has AABB for bounds check
 
 // NOTE: hierarchy depth and packed-field layout are defined in task_contract.wgsl.
 const NUM_LEVELS: u32 = BINNING_NUM_LEVELS;

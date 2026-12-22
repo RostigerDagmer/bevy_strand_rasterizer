@@ -8,6 +8,7 @@ pub mod strand_cache;
 
 pub use bevy_gpu_paging_allocator as allocator;
 pub use plugin::StrandRasterizerPlugin;
+type StrandBindings = allocator::PagingBindings<StrandRasterizerPlugin>;
 
 pub mod prelude {
     pub use crate::{
@@ -22,3 +23,6 @@ pub mod prelude {
         strand_cache::{StrandCacheAsset, StrandCacheAssetLoader},
     };
 }
+
+#[cfg(test)]
+mod ownership_tests;

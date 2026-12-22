@@ -103,7 +103,7 @@ impl FromWorld for CompositionPipeline {
 
         let shader = world
             .resource::<AssetServer>()
-            .load(crate::plugin::embedded_shader_path("strand_composite.wgsl"));
+            .load(crate::plugin::embedded_shader_path("strand_composite.wesl"));
 
         let pipeline_cache = world.resource::<PipelineCache>();
 
@@ -112,6 +112,7 @@ impl FromWorld for CompositionPipeline {
             layout: vec![layout_descriptor],
             vertex: fullscreen_shader.to_vertex_state(),
             fragment: Some(FragmentState {
+                constants: Default::default(),
                 shader: shader.clone(),
                 shader_defs: vec![],
                 entry_point: Some("fragment".into()),

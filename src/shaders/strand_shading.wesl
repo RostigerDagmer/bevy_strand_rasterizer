@@ -1,45 +1,43 @@
-#import bevy_render::view::View
-#import bevy_render::mesh::mesh_bindings::Instance // If needed for transforms
-#import bevy_pbr::{
+import bevy_render::view::View;
+
+import bevy_pbr::render::{
     mesh_view_types::POINT_LIGHT_FLAGS_SPOT_LIGHT_Y_NEGATIVE,
-}
-#import bevy_pbr::mesh_view_types as types
-#import "embedded://strand_software_rasterizer/shaders/shading_LUTs.wgsl"::{
+};
+import bevy_pbr::render::mesh_view_types as types;
+import strand_software_rasterizer::shaders::shading_LUTs::{
     LEG_ROOTS_5,
     LEG_WEIGHTS_5,
     LEG_ROOTS_10,
     LEG_WEIGHTS_10,
     LEG_ROOTS_15,
     LEG_WEIGHTS_15,
-}
-#import "embedded://strand_software_rasterizer/shaders/types.wgsl"::{
+};
+import strand_software_rasterizer::shaders::types::{
     DevicePtr,
     FroxelConfig,
-    StrandMeta,
     StrandMaterial,
     Vertices,
     Indices,
     Materials,
-    Meta,
     PushConstants,
     StrandInstance,
-}
-#import bevy_vsms::virtual_surface_types::{
+};
+import bevy_vsms::shaders::virtual_surface_types::{
     VirtualPageTableEntry,
     VirtualPageTableMetaRow,
     vsms_virtual_page_table_address,
-}
+};
 
-#import "embedded://strand_software_rasterizer/shaders/task_contract.wgsl"::{
+import strand_software_rasterizer::shaders::task_contract::{
     BinningTask,
-}
+};
 
-#import "embedded://strand_software_rasterizer/shaders/queues.wgsl"::{
+import strand_software_rasterizer::shaders::queues::{
     BinningQueue,
     ShadingQueue,
-}
+};
 
-#import "embedded://strand_software_rasterizer/shaders/common.wgsl"::{
+import strand_software_rasterizer::shaders::common::{
     DOM_GAMMA,
     // PI,
     // PI_HALF,
@@ -47,21 +45,21 @@
     find_clip_bounds,
     normalize_depth01,
     world_to_screen_raw,
-}
+};
+enable wgpu_binding_array;
 
 const PI = 3.14159265359;
 const PI_HALF = PI / 2.0;
 const SQRT_2_PI = 2.5066282746310002;
 
-const MAX_TEXTURE_EXT: u32 = #MAX_TEXTURE_EXTENT;
-const WORKGROUP_SIZE: u32 = #WORKGROUP_SIZE;
-const SIZEOF_METADATA: u32 = #SIZEOF_METADATA;
-const SIZEOF_MATERIAL: u32 = #SIZEOF_MATERIAL;
-const SIZEOF_VERTEX: u32 = #SIZEOF_VERTEX;
-const DOM_SLICES: u32 = #{NUM_DOM_SLICES};
+const MAX_TEXTURE_EXT: u32 = constants::MAX_TEXTURE_EXTENT;
+const WORKGROUP_SIZE: u32 = constants::WORKGROUP_SIZE;
+const SIZEOF_MATERIAL: u32 = constants::SIZEOF_MATERIAL;
+const SIZEOF_VERTEX: u32 = constants::SIZEOF_VERTEX;
+const DOM_SLICES: u32 = constants::NUM_DOM_SLICES;
 const INVALID_PTR: u32 = 0xFFFFFFFFu;
-const VSMS_OPACITY_POOL_TEXTURE_COUNT: u32 = #{VSMS_OPACITY_POOL_TEXTURE_COUNT};
-const VSMS_DEPTH_POOL_TEXTURE_COUNT: u32 = #{VSMS_DEPTH_POOL_TEXTURE_COUNT};
+const VSMS_OPACITY_POOL_TEXTURE_COUNT: u32 = constants::VSMS_OPACITY_POOL_TEXTURE_COUNT;
+const VSMS_DEPTH_POOL_TEXTURE_COUNT: u32 = constants::VSMS_DEPTH_POOL_TEXTURE_COUNT;
 
 var<immediate> pc: PushConstants;
 struct FrustumDesc {
@@ -83,36 +81,34 @@ struct FrustumDesc {
     pad2: u32,
 }
 
-@group(#{BIND_ARRAYS}) @binding(#{VERTICES}) var<storage, read_write> vertices: binding_array<Vertices>;
-@group(#{BIND_ARRAYS}) @binding(#{INDICES}) var<storage, read_write> indices: binding_array<Indices>;
-@group(#{BIND_ARRAYS}) @binding(#{STRAND_METADATA}) var<storage, read_write> strand_metadata: binding_array<Meta>;
-@group(#{BIND_ARRAYS}) @binding(#{STRAND_MATERIALS}) var<storage, read_write> materials: binding_array<Materials>;
+@group(constants::BIND_ARRAYS) @binding(constants::VERTICES) var<storage, read_write> vertices: binding_array<Vertices>;
+@group(constants::BIND_ARRAYS) @binding(constants::INDICES) var<storage, read_write> indices: binding_array<Indices>;
+@group(constants::BIND_ARRAYS) @binding(constants::STRAND_MATERIALS) var<storage, read_write> materials: binding_array<Materials>;
 
-@group(#{PAGE_TABLES}) @binding(#{VERTICES}) var<storage, read_write> t_vertices: array<DevicePtr>;
-@group(#{PAGE_TABLES}) @binding(#{INDICES}) var<storage, read_write> t_indices: array<DevicePtr>;
-@group(#{PAGE_TABLES}) @binding(#{STRAND_METADATA}) var<storage, read_write> t_strand_metadata: array<DevicePtr>;
-@group(#{PAGE_TABLES}) @binding(#{STRAND_MATERIALS}) var<storage, read_write> t_materials: array<DevicePtr>;
+@group(constants::PAGE_TABLES) @binding(constants::VERTICES) var<storage, read_write> t_vertices: array<DevicePtr>;
+@group(constants::PAGE_TABLES) @binding(constants::INDICES) var<storage, read_write> t_indices: array<DevicePtr>;
+@group(constants::PAGE_TABLES) @binding(constants::STRAND_MATERIALS) var<storage, read_write> t_materials: array<DevicePtr>;
 
-@group(#{SHADING_GROUP}) @binding(#{VIEW_UNIFORM}) var<uniform> view: View;
-@group(#{SHADING_GROUP}) @binding(#{LIGHT_UNIFORM}) var<uniform> lights: types::Lights;
-@group(#{SHADING_GROUP}) @binding(#{BINNING_QUEUE}) var<storage, read> binning_queue: BinningQueue;
-@group(#{SHADING_GROUP}) @binding(#{SHADING_QUEUE}) var<storage, read> shading_queue: ShadingQueue;
-@group(#{SHADING_GROUP}) @binding(#{FRUSTUM_TABLE}) var<storage, read> frustum_table: array<FrustumDesc>;
-@group(#{SHADING_GROUP}) @binding(#{OUTPUT_TEXTURE}) var output_texture: texture_storage_2d_array<rgba8unorm, write>;
-@group(#{SHADING_GROUP}) @binding(#{STRAND_INSTANCES}) var<storage, read> strand_instances: array<StrandInstance>;
-@group(#{SHADING_GROUP}) @binding(#{SHADOW_DOM_SURFACE_IDS}) var<storage, read> shadow_dom_surface_ids: array<vec2<u32>>;
-@group(#{SHADING_GROUP}) @binding(#{SHADOW_HISTORY_PREV}) var shadow_history_prev: texture_2d_array<f32>;
-@group(#{SHADING_GROUP}) @binding(#{SHADOW_HISTORY_NEXT}) var shadow_history_next: texture_storage_2d_array<rgba16float, write>;
+@group(constants::SHADING_GROUP) @binding(constants::VIEW_UNIFORM) var<uniform> view: View;
+@group(constants::SHADING_GROUP) @binding(constants::LIGHT_UNIFORM) var<uniform> lights: types::Lights;
+@group(constants::SHADING_GROUP) @binding(constants::BINNING_QUEUE) var<storage, read> binning_queue: BinningQueue;
+@group(constants::SHADING_GROUP) @binding(constants::SHADING_QUEUE) var<storage, read> shading_queue: ShadingQueue;
+@group(constants::SHADING_GROUP) @binding(constants::FRUSTUM_TABLE) var<storage, read> frustum_table: array<FrustumDesc>;
+@group(constants::SHADING_GROUP) @binding(constants::OUTPUT_TEXTURE) var output_texture: texture_storage_2d_array<rgba8unorm, write>;
+@group(constants::SHADING_GROUP) @binding(constants::STRAND_INSTANCES) var<storage, read> strand_instances: array<StrandInstance>;
+@group(constants::SHADING_GROUP) @binding(constants::SHADOW_DOM_SURFACE_IDS) var<storage, read> shadow_dom_surface_ids: array<vec2<u32>>;
+@group(constants::SHADING_GROUP) @binding(constants::SHADOW_HISTORY_PREV) var shadow_history_prev: texture_2d_array<f32>;
+@group(constants::SHADING_GROUP) @binding(constants::SHADOW_HISTORY_NEXT) var shadow_history_next: texture_storage_2d_array<rgba16float, write>;
 
-@group(#{VSMS_OPACITY_WRITE_GROUP}) @binding(#{VSMS_POOL_TEXTURE_BINDING}) var shadow_opacity_maps: binding_array<texture_3d<f32> >;
-@group(#{VSMS_OPACITY_WRITE_GROUP}) @binding(#{VSMS_POOL_SAMPLER_BINDING}) var shadow_opacity_sampler: sampler;
-@group(#{VSMS_DEPTH_WRITE_GROUP}) @binding(#{VSMS_POOL_TEXTURE_BINDING}) var shadow_depth_maps: binding_array<texture_2d_array<f32> >;
-@group(#{VSMS_DEPTH_WRITE_GROUP}) @binding(#{VSMS_POOL_SAMPLER_BINDING}) var shadow_depth_sampler: sampler;
+@group(constants::VSMS_OPACITY_WRITE_GROUP) @binding(constants::VSMS_POOL_TEXTURE_BINDING) var shadow_opacity_maps: binding_array<texture_3d<f32> >;
+@group(constants::VSMS_OPACITY_WRITE_GROUP) @binding(constants::VSMS_POOL_SAMPLER_BINDING) var shadow_opacity_sampler: sampler;
+@group(constants::VSMS_DEPTH_WRITE_GROUP) @binding(constants::VSMS_POOL_TEXTURE_BINDING) var shadow_depth_maps: binding_array<texture_2d_array<f32> >;
+@group(constants::VSMS_DEPTH_WRITE_GROUP) @binding(constants::VSMS_POOL_SAMPLER_BINDING) var shadow_depth_sampler: sampler;
 
-@group(#{VSMS_OPACITY_TABLE_GROUP}) @binding(#{VSMS_VIRTUAL_META_BINDING}) var<storage, read> opacity_virtual_meta: array<VirtualPageTableMetaRow>;
-@group(#{VSMS_OPACITY_TABLE_GROUP}) @binding(#{VSMS_VIRTUAL_PAGE_TABLE_BINDING}) var<storage, read> opacity_virtual_pages: array<VirtualPageTableEntry>;
-@group(#{VSMS_DEPTH_TABLE_GROUP}) @binding(#{VSMS_VIRTUAL_META_BINDING}) var<storage, read> depth_virtual_meta: array<VirtualPageTableMetaRow>;
-@group(#{VSMS_DEPTH_TABLE_GROUP}) @binding(#{VSMS_VIRTUAL_PAGE_TABLE_BINDING}) var<storage, read> depth_virtual_pages: array<VirtualPageTableEntry>;
+@group(constants::VSMS_OPACITY_TABLE_GROUP) @binding(constants::VSMS_VIRTUAL_META_BINDING) var<storage, read> opacity_virtual_meta: array<VirtualPageTableMetaRow>;
+@group(constants::VSMS_OPACITY_TABLE_GROUP) @binding(constants::VSMS_VIRTUAL_PAGE_TABLE_BINDING) var<storage, read> opacity_virtual_pages: array<VirtualPageTableEntry>;
+@group(constants::VSMS_DEPTH_TABLE_GROUP) @binding(constants::VSMS_VIRTUAL_META_BINDING) var<storage, read> depth_virtual_meta: array<VirtualPageTableMetaRow>;
+@group(constants::VSMS_DEPTH_TABLE_GROUP) @binding(constants::VSMS_VIRTUAL_PAGE_TABLE_BINDING) var<storage, read> depth_virtual_pages: array<VirtualPageTableEntry>;
 
 fn shading_atlas_coord(linear_idx: u32, dims: vec2<u32>) -> vec2<i32> {
     return vec2<i32>(i32(linear_idx % dims.x), i32(linear_idx / dims.x));
@@ -127,7 +123,7 @@ fn shading_atlas_coord(linear_idx: u32, dims: vec2<u32>) -> vec2<i32> {
 // }
 
 // struct DirectionalLight {
-//     cascades: array<DirectionalCascade, #{MAX_CASCADES_PER_LIGHT}>,
+//     cascades: array<DirectionalCascade, constants::MAX_CASCADES_PER_LIGHT>,
 //     color: vec4<f32>,
 //     direction_to_light: vec3<f32>,
 //     // 'flags' is a bit field indicating various options. u32 is 32 bits so we have up to 32 options.
@@ -147,7 +143,7 @@ fn shading_atlas_coord(linear_idx: u32, dims: vec2<u32>) -> vec2<i32> {
 
 // struct Lights {
 //     // NOTE: this array size must be kept in sync with the constants defined in bevy_pbr/src/render/light.rs
-//     directional_lights: array<DirectionalLight, #{MAX_DIRECTIONAL_LIGHTS}u>,
+//     directional_lights: array<DirectionalLight, constants::MAX_DIRECTIONAL_LIGHTS>,
 //     ambient_color: vec4<f32>,
 //     // x/y/z dimensions and n_clusters in w
 //     cluster_dimensions: vec4<u32>,
@@ -625,20 +621,13 @@ fn shade_strands(
     let instance = strand_instances[inst_id];
     let vertex_id = instance.vertex_id;
     let index_id = instance.index_id;
-    let meta_id = instance.meta_id;
     let material_id = instance.material_id;
 
     let vertex_ptr = t_vertices[vertex_id];
     let index_ptr = t_indices[index_id];
-    let meta_ptr = t_strand_metadata[meta_id];
     let material_ptr = t_materials[material_id];
 
-    let strand_local = task.chunk_id;
-    let meta_base = meta_ptr.offset / SIZEOF_METADATA;
-    let strand_meta = strand_metadata[meta_ptr.slab].ms[meta_base + strand_local];
-
     let seg_idx = task.seg_idx;
-    let seg_local = seg_idx - strand_meta.offset;
 
     let index_base = index_ptr.offset / 4u;
     let vertex_base = vertex_ptr.offset / SIZEOF_VERTEX;
@@ -655,12 +644,12 @@ fn shade_strands(
     let V = normalize(cross(binormal, tangent));
 
     let material_base = material_ptr.offset / SIZEOF_MATERIAL;
-    let material = materials[material_ptr.slab].mats[material_base + strand_meta.material_idx];
+    let material = materials[material_ptr.slab].mats[material_base + task.material_idx];
 
     var accum_color = vec4<f32>(0.0, 0.0, 0.0, material.absorption_color.w);
     let layer = inst_id;
     let atlas_dims = textureDimensions(shadow_history_prev, 0);
-    let atlas_idx = strand_meta.offset + seg_local;
+    let atlas_idx = seg_idx;
     let history_coord = shading_atlas_coord(atlas_idx, atlas_dims);
     let strand_midpoint = mix(v0.xyz, v1.xyz, 0.5);
     let current_scattering_visibility = sample_average_shadow_visibility(strand_midpoint);

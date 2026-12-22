@@ -1,6 +1,6 @@
-#import "embedded://strand_software_rasterizer/shaders/types.wgsl"::{ PushConstants }
+import strand_software_rasterizer::shaders::types::{ PushConstants };
 
-const WORKGROUP_SIZE: u32 = #WORKGROUP_SIZE;
+const WORKGROUP_SIZE: u32 = constants::WORKGROUP_SIZE;
 const DEPTH_QUANT_MAX: u32 = 16777215u;
 
 struct FrustumDesc {

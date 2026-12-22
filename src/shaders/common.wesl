@@ -1,5 +1,5 @@
-#import bevy_render::view::View
-#import "embedded://strand_software_rasterizer/shaders/types.wgsl"::{
+import bevy_render::view::View;
+import strand_software_rasterizer::shaders::types::{
     Aabb,
     FroxelConfig,
     SegmentRef,
@@ -7,7 +7,7 @@
     StrandMeta,
     PushConstants,
     DevicePtr,
-}
+};
 
 const PI = 3.14159265359;
 const PI_HALF = PI / 2.0;

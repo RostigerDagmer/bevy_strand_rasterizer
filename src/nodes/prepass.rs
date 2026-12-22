@@ -1,3 +1,4 @@
+use crate::StrandBindings;
 use bevy::{
     core_pipeline::prepass::ViewPrepassTextures,
     ecs::world::World,
@@ -10,7 +11,6 @@ use bevy::{
         view::{ViewUniformOffset, ViewUniforms},
     },
 };
-use bevy_gpu_paging_allocator::GpuPagingAllocator;
 use bevy_vsms::request::VirtualSurfaceRequestBitmapRuntime;
 
 use crate::{
@@ -33,7 +33,7 @@ pub fn work_preparation_pass(
 
     let pipeline_cache = world.resource::<PipelineCache>();
     let render_device = world.resource::<RenderDevice>();
-    let allocator = world.resource::<GpuPagingAllocator>();
+    let allocator = world.resource::<StrandBindings>();
     let prepass_pipeline = world.resource::<StrandPrepassPipeline>();
     let prepass_resources = world.resource::<StrandPrepassResources>();
     let raster_resources = world.resource::<StrandRasterizerResources>();
@@ -192,7 +192,7 @@ pub fn work_preparation_pass(
     else {
         return;
     };
-    info!("Running prepass");
+    trace!("Running prepass");
     run_prepass(
         &mut render_context,
         pipeline_cache,
@@ -229,5 +229,5 @@ pub fn work_preparation_pass(
         prepass_resources.coarse_count_page_capacity,
         prepass_resources.coarse_range_capacity,
     );
-    info!("Finished prepass");
+    trace!("Finished prepass");
 }

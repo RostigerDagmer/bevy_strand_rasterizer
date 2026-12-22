@@ -1,3 +1,4 @@
+use crate::StrandBindings;
 use bevy::{
     ecs::world::World,
     log::*,
@@ -9,7 +10,6 @@ use bevy::{
         view::{ViewUniformOffset, ViewUniforms},
     },
 };
-use bevy_gpu_paging_allocator::GpuPagingAllocator;
 use bevy_vsms::{allocator::VirtualSurfaceRuntime, api::VirtualSurfaceKind};
 
 use crate::pipelines::{
@@ -38,7 +38,7 @@ pub fn strand_shading_pass(
     let shading_pipeline = world.resource::<StrandShadingPipeline>();
     let prepass_resources = world.resource::<StrandPrepassResources>();
     let shading_resources = world.resource::<StrandShadingResources>();
-    let allocator = world.resource::<GpuPagingAllocator>();
+    let allocator = world.resource::<StrandBindings>();
     let raster_resources = world.resource::<StrandRasterizerResources>();
     if raster_resources.strand_count.is_none() {
         return;

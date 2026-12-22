@@ -17,15 +17,13 @@ use bevy::{
     },
     shader::ShaderDefVal,
 };
-use bevy_gpu_paging_allocator::{
-    BindGroupBuilder, PAGING_BUFFER_GROUP, PAGING_TABLE_GROUP, compose_pipeline_layout,
-};
+use bevy_gpu_paging_allocator::{PAGING_BUFFER_GROUP, PAGING_TABLE_GROUP, compose_pipeline_layout};
 use bevy_vsms::{allocator::VirtualSurfaceRuntime, api::VirtualSurfaceKind};
 
 use std::collections::HashMap;
 
 use crate::{
-    allocator::GpuPagingAllocator, components::FroxelConfig, pipelines::layouts,
+    StrandBindings, components::FroxelConfig, pipelines::layouts,
     pipelines::task_contract::BINNING_POOL_CHUNK_SIZE, plugin::MAX_TEXTURE_EXTENT,
     resources::ComputeInvocationDims, shader_types::PushConstants,
 };
@@ -39,8 +37,7 @@ use super::{
 #[derive(Resource, Default)]
 pub struct StrandRasterizerResources {
     pub pipeline: Option<ComputePipeline>,
-    pub froxel_buffer: HashMap<Entity, Buffer>,
-    pub froxel_config_buffer: HashMap<Entity, Buffer>,
+    pub output_size: Option<UVec2>,
     pub output_texture_resource: Option<Texture>,
     pub output_depth_resource: Option<Texture>,
     pub output_texture: Option<TextureView>,
@@ -242,13 +239,13 @@ impl FromWorld for StrandRasterizerPipeline {
 
 pub fn update_strand_raster_pipeline(
     mut pipeline: ResMut<StrandRasterizerPipeline>,
-    allocator: Res<GpuPagingAllocator>,
+    allocator: Res<StrandBindings>,
     invocation_dims: Res<ComputeInvocationDims>,
     vsms_runtime: Res<VirtualSurfaceRuntime>,
     shader_loader: Res<AssetServer>,
     pipeline_cache: Res<PipelineCache>,
 ) {
-    let current_state = allocator.bindgroups_epoch;
+    let current_state = allocator.layout_epoch;
     let workgroup_size = invocation_dims.threads_per_workgroup.max(1);
     let Some(opacity_pool_binding) = vsms_runtime
         .pool_bindings
@@ -273,20 +270,9 @@ pub fn update_strand_raster_pipeline(
         return;
     }
 
-    if allocator.buffer_bind_group_layout.is_none()
-        || allocator.pagetable_bind_group_layout.is_none()
-    {
+    let Some((buffer_layout, table_layout)) = allocator.layouts() else {
         return;
-    }
-    let allocator_layout_entries = allocator.layout_entries();
-    let buffer_layout = BindGroupLayoutDescriptor::new(
-        "gpu_paging_allocator_buffer_layout",
-        &allocator_layout_entries.pools,
-    );
-    let table_layout = BindGroupLayoutDescriptor::new(
-        "gpu_paging_allocator_table_layout",
-        &allocator_layout_entries.page_tables,
-    );
+    };
     let opacity_pool_layout = opacity_pool_binding.layout_descriptor.clone();
     let depth_pool_layout = depth_pool_binding.layout_descriptor.clone();
 
@@ -369,9 +355,10 @@ pub fn update_strand_raster_pipeline(
     };
 
     let rasterize_shader = shader_loader.load(crate::plugin::embedded_shader_path(
-        "strand_rasterizer.wgsl",
+        "strand_rasterizer.wesl",
     ));
     let rasterize_pipeline = pipeline_cache.queue_compute_pipeline(ComputePipelineDescriptor {
+        constants: Default::default(),
         label: Some("strand_rasterize_pipeline".into()),
         layout,
         shader: rasterize_shader,
@@ -493,6 +480,13 @@ pub fn create_strand_raster_bind_group(
 }
 
 // Create output texture for the rasterizer
+fn raster_target_usage() -> TextureUsages {
+    let usage = TextureUsages::STORAGE_BINDING | TextureUsages::TEXTURE_BINDING;
+    #[cfg(test)]
+    let usage = usage | TextureUsages::COPY_SRC;
+    usage
+}
+
 pub fn recreate_render_target_texture(
     device: &RenderDevice,
     config: &FroxelConfig,
@@ -508,7 +502,7 @@ pub fn recreate_render_target_texture(
         sample_count: 1,
         dimension: TextureDimension::D2,
         format: TextureFormat::Rgba8Unorm,
-        usage: TextureUsages::STORAGE_BINDING | TextureUsages::TEXTURE_BINDING,
+        usage: raster_target_usage(),
         view_formats: &[],
     });
     let view = texture.create_view(&TextureViewDescriptor::default());
@@ -530,7 +524,7 @@ pub fn recreate_render_target_depth_texture(
         sample_count: 1,
         dimension: TextureDimension::D2,
         format: TextureFormat::R32Float,
-        usage: TextureUsages::STORAGE_BINDING | TextureUsages::TEXTURE_BINDING,
+        usage: raster_target_usage(),
         view_formats: &[],
     });
     let view = texture.create_view(&TextureViewDescriptor::default());
@@ -541,7 +535,7 @@ pub fn run_raster_pass(
     render_context: &mut RenderContext,
     pipeline_cache: &PipelineCache,
     pipeline: &StrandRasterizerPipeline,
-    allocator: &GpuPagingAllocator,
+    allocator: &StrandBindings,
     _froxel_config: &FroxelConfig,
     frustum_id: u32,
     resources: &StrandRasterizerResources,
@@ -564,12 +558,14 @@ pub fn run_raster_pass(
         base_array_layer: 0,
         array_layer_count: None,
     };
+    let clear_span = diagnostics.time_span(encoder, "strand_rasterizer/clear");
     if let Some(output_texture) = resources.output_texture_resource.as_ref() {
         encoder.clear_texture(output_texture, &clear_range);
     }
     if let Some(output_depth) = resources.output_depth_resource.as_ref() {
         encoder.clear_texture(output_depth, &clear_range);
     }
+    clear_span.end(encoder);
 
     // --- Rasterize ---
     {

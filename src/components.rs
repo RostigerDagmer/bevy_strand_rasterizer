@@ -1,5 +1,5 @@
 use bevy::{
-    math::{Mat4, Vec4, bounding::Aabb3d},
+    math::{Mat4, Vec4}, shape::Aabb3d,
     prelude::*,
     render::{extract_component::ExtractComponent, render_resource::ShaderType},
 };
@@ -19,6 +19,7 @@ pub struct StrandCache {
 }
 
 #[derive(Component, ExtractComponent, Debug, Clone)]
+#[extract_app(bevy::render::RenderApp)]
 pub struct StrandGeometry {
     pub vertices: Handle<VirtualShaderStorageBuffer>,
     pub indices: Handle<VirtualShaderStorageBuffer>,
@@ -32,6 +33,7 @@ pub struct StrandGeometry {
 }
 
 #[derive(Component, ExtractComponent, Debug, Clone, Copy)]
+#[extract_app(bevy::render::RenderApp)]
 pub struct StrandInstanceTransform {
     pub world_from_local: Mat4,
     pub local_from_world: Mat4,
@@ -57,6 +59,7 @@ impl From<&GlobalTransform> for StrandInstanceTransform {
 }
 
 #[derive(Component, ExtractComponent, ShaderType, Reflect, Copy, Clone, Pod, Zeroable)]
+#[extract_app(bevy::render::RenderApp)]
 #[repr(C)]
 pub struct StrandMaterial {
     pub absorption_color: Vec4,
@@ -89,6 +92,7 @@ impl Default for StrandMaterial {
 }
 
 #[derive(Component, ExtractComponent, Copy, Clone, Pod, Zeroable, Debug)]
+#[extract_app(bevy::render::RenderApp)]
 #[repr(C)]
 pub struct FroxelConfig {
     pub screen_width: u32,

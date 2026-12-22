@@ -4,6 +4,7 @@ use bevy::{
     log::*,
     prelude::Entity,
     render::{
+        diagnostic::RecordDiagnostics,
         render_resource::PipelineCache,
         renderer::{RenderContext, ViewQuery},
         view::{ViewTarget, ViewUniformOffset, ViewUniforms},
@@ -66,8 +67,10 @@ pub fn composition_pass(world: &World, view: ViewQuery<Entity>, mut render_conte
     // Get the input texture (result of main pass)
     // let input_texture = view_target.get_color_attachment().view; // <- this one is multisampled
     let input_texture = view_target.main_texture_view();
-    debug!("Depth target {:?}", depth_target.depth_view());
-    let scene_depth_texture = depth_target.depth_view().expect("Depth prepass enabled");
+    debug!("Depth target {:?}", depth_target.depth_only_view());
+    let scene_depth_texture = depth_target
+        .depth_only_view()
+        .expect("Depth prepass enabled");
 
     let bind_group = render_context.render_device().create_bind_group(
         "composition_bind_group",
@@ -104,6 +107,12 @@ pub fn composition_pass(world: &World, view: ViewQuery<Entity>, mut render_conte
     let post_process = view_target.post_process_write();
     let destination_texture = post_process.destination; // TextureView to write to
 
+    let diagnostics = render_context.diagnostic_recorder();
+    let diagnostics = diagnostics.as_deref();
+    let span = diagnostics.time_span(
+        render_context.command_encoder(),
+        "strand_rasterizer/composite",
+    );
     let mut render_pass = render_context.begin_tracked_render_pass(RenderPassDescriptor {
         label: Some("composition_pass"),
         color_attachments: &[Some(RenderPassColorAttachment {
@@ -128,5 +137,7 @@ pub fn composition_pass(world: &World, view: ViewQuery<Entity>, mut render_conte
     render_pass.set_render_pipeline(pipeline);
     render_pass.set_bind_group(0, &bind_group, &[view_uniform_offset.offset]);
     render_pass.draw(0..3, 0..1); // Draw a fullscreen triangle
-    info!("Finished Compositing");
+    drop(render_pass);
+    span.end(render_context.command_encoder());
+    trace!("Finished Compositing");
 }

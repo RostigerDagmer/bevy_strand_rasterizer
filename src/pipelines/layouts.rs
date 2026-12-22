@@ -27,7 +27,6 @@ pub mod prepass {
     pub const COARSE_RANGE_QUEUE: u32 = 28;
     pub const COARSE_INTERVAL_HEADS: u32 = 29;
     pub const COARSE_INTERVAL_REFS: u32 = 30;
-    pub const COARSE_RANGE_LOOKUP: u32 = 31;
     pub const COARSE_COUNT_PAGE_TABLE: u32 = 32;
     pub const COARSE_COUNT_PAGES: u32 = 33;
     pub const STRAND_INSTANCES: u32 = 34;
@@ -88,7 +87,6 @@ pub mod prepass {
             ShaderDefVal::UInt("COARSE_RANGE_QUEUE".into(), COARSE_RANGE_QUEUE),
             ShaderDefVal::UInt("COARSE_INTERVAL_HEADS".into(), COARSE_INTERVAL_HEADS),
             ShaderDefVal::UInt("COARSE_INTERVAL_REFS".into(), COARSE_INTERVAL_REFS),
-            ShaderDefVal::UInt("COARSE_RANGE_LOOKUP".into(), COARSE_RANGE_LOOKUP),
             ShaderDefVal::UInt("COARSE_COUNT_PAGE_TABLE".into(), COARSE_COUNT_PAGE_TABLE),
             ShaderDefVal::UInt("COARSE_COUNT_PAGES".into(), COARSE_COUNT_PAGES),
             ShaderDefVal::UInt("STRAND_INSTANCES".into(), STRAND_INSTANCES),

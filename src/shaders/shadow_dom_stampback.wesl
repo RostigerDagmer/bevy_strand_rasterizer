@@ -1,10 +1,11 @@
-#import bevy_vsms::virtual_surface_types::{
+import bevy_vsms::shaders::virtual_surface_types::{
     VirtualPageTableEntry,
     VirtualPageTableMetaRow,
     vsms_virtual_page_table_address,
-}
+};
+enable wgpu_binding_array;
 
-const VSMS_DEPTH_POOL_TEXTURE_COUNT: u32 = #{VSMS_DEPTH_POOL_TEXTURE_COUNT};
+const VSMS_DEPTH_POOL_TEXTURE_COUNT: u32 = constants::VSMS_DEPTH_POOL_TEXTURE_COUNT;
 
 struct FrustumDesc {
     screen_width: u32,
@@ -32,15 +33,15 @@ struct StampParams {
     _pad2: u32,
 }
 
-@group(#{STAMP_GROUP}) @binding(#{FRUSTUM_TABLE}) var<storage, read> frustum_table: array<FrustumDesc>;
-@group(#{STAMP_GROUP}) @binding(#{SHADOW_DOM_SURFACE_IDS}) var<storage, read> shadow_dom_surface_ids: array<vec2<u32>>;
-@group(#{STAMP_GROUP}) @binding(#{PARAMS}) var<uniform> params: StampParams;
+@group(constants::STAMP_GROUP) @binding(constants::FRUSTUM_TABLE) var<storage, read> frustum_table: array<FrustumDesc>;
+@group(constants::STAMP_GROUP) @binding(constants::SHADOW_DOM_SURFACE_IDS) var<storage, read> shadow_dom_surface_ids: array<vec2<u32>>;
+@group(constants::STAMP_GROUP) @binding(constants::PARAMS) var<uniform> params: StampParams;
 
-@group(#{VSMS_DEPTH_READ_GROUP}) @binding(#{VSMS_POOL_TEXTURE_BINDING}) var shadow_depth_maps: binding_array<texture_2d_array<f32>>;
-@group(#{VSMS_DEPTH_READ_GROUP}) @binding(#{VSMS_POOL_SAMPLER_BINDING}) var shadow_depth_sampler: sampler;
+@group(constants::VSMS_DEPTH_READ_GROUP) @binding(constants::VSMS_POOL_TEXTURE_BINDING) var shadow_depth_maps: binding_array<texture_2d_array<f32>>;
+@group(constants::VSMS_DEPTH_READ_GROUP) @binding(constants::VSMS_POOL_SAMPLER_BINDING) var shadow_depth_sampler: sampler;
 
-@group(#{VSMS_DEPTH_TABLE_GROUP}) @binding(#{VSMS_VIRTUAL_META_BINDING}) var<storage, read> depth_virtual_meta: array<VirtualPageTableMetaRow>;
-@group(#{VSMS_DEPTH_TABLE_GROUP}) @binding(#{VSMS_VIRTUAL_PAGE_TABLE_BINDING}) var<storage, read> depth_virtual_pages: array<VirtualPageTableEntry>;
+@group(constants::VSMS_DEPTH_TABLE_GROUP) @binding(constants::VSMS_VIRTUAL_META_BINDING) var<storage, read> depth_virtual_meta: array<VirtualPageTableMetaRow>;
+@group(constants::VSMS_DEPTH_TABLE_GROUP) @binding(constants::VSMS_VIRTUAL_PAGE_TABLE_BINDING) var<storage, read> depth_virtual_pages: array<VirtualPageTableEntry>;
 
 struct VertexOut {
     @builtin(position) position: vec4<f32>,
