@@ -702,7 +702,10 @@ fn rasterize_strands(
     workgroupBarrier();
 
     if depth_worker == 0u && active_pixel && page_valid && shadow_pixel_ready[pixel_slot] != 0u {
-        textureStore(deep_opacity_maps_depth[i32(depth_physical_index)], depth_px, 0, vec4<f32>(shadow_z0[pixel_slot], 0.0, 0.0, 0.0));
+        // Preserve opaque occlusion for strand shading without stamping Bevy's
+        // own geometry back into other cascades at the DOM's sampling density.
+        let stored_z = select(-opaque_shadow_depth, shadow_z0[pixel_slot], found_z0);
+        textureStore(deep_opacity_maps_depth[i32(depth_physical_index)], depth_px, 0, vec4<f32>(stored_z, 0.0, 0.0, 0.0));
 
         var acc = 0.0;
         let terminal_slice = opaque_terminal_slice(shadow_z0[pixel_slot], opaque_shadow_depth, min(DOM_SLICES, opacity_page_size.z));
@@ -827,7 +830,8 @@ fn sample_shadow_dom_visibility(p_world: vec3<f32>, light_layer: u32) -> f32 {
 
     let opacity_px = vec2<i32>(i32(px.x % opacity_page_size.x), i32(px.y % opacity_page_size.y));
     let depth_px = vec2<i32>(i32(px.x % depth_page_size.x), i32(px.y % depth_page_size.y));
-    let z0 = textureLoad(shadow_depth_maps[i32(depth_entry.physical_index)], depth_px, 0, 0).x;
+    // The sign marks opaque-only depth for stampback. Both kinds shade strands.
+    let z0 = abs(textureLoad(shadow_depth_maps[i32(depth_entry.physical_index)], depth_px, 0, 0).x);
     if z0 <= 0.0 {
         return 1.0;
     }

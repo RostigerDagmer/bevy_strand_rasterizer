@@ -152,10 +152,13 @@ fn check_history(app: &mut App) {
     }
 }
 
-#[test]
-#[ignore = "requires a Vulkan device supporting the strand pipelines"]
-fn one_contribution_per_segment_per_pixel() {
+fn headless_app() -> App {
     let mut app = App::new();
+    // Multiple headless apps share Bevy's process-wide tracing subscriber.
+    static LOG: std::sync::Once = std::sync::Once::new();
+    LOG.call_once(|| {
+        app.add_plugins(bevy::log::LogPlugin::default());
+    });
     app.add_plugins(
         DefaultPlugins
             .set(WindowPlugin {
@@ -173,6 +176,8 @@ fn one_contribution_per_segment_per_pixel() {
                 })),
                 ..default()
             })
+            .disable::<bevy::log::LogPlugin>()
+            .disable::<bevy::gilrs::GilrsPlugin>()
             .disable::<WinitPlugin>()
             .disable::<bevy::audio::AudioPlugin>()
             .disable::<PipelinedRenderingPlugin>(),
@@ -184,6 +189,13 @@ fn one_contribution_per_segment_per_pixel() {
     });
     app.finish();
     app.cleanup();
+    app
+}
+
+#[test]
+#[ignore = "requires a Vulkan device supporting the strand pipelines"]
+fn one_contribution_per_segment_per_pixel() {
+    let mut app = headless_app();
     let world = app.world_mut();
     let target = world
         .resource_mut::<Assets<Image>>()
@@ -368,5 +380,125 @@ fn one_contribution_per_segment_per_pixel() {
                 .translation
                 .x = 0.0;
         }
+    }
+}
+
+#[test]
+#[ignore = "requires a Vulkan device supporting the strand pipelines"]
+fn strand_and_opaque_shadows_cross_cascade_split() {
+    use bevy::{
+        core_pipeline::tonemapping::{DebandDither, Tonemapping},
+        light::{CascadeShadowConfigBuilder, DirectionalLightShadowMap},
+        render::{render_asset::RenderAssets, texture::GpuImage},
+    };
+
+    let mut app = headless_app();
+    let world = app.world_mut();
+    world.insert_resource(DirectionalLightShadowMap { size: 1024 });
+    world.insert_resource(TileDebugSettings {
+        enabled: false,
+        ..default()
+    });
+    let mut image =
+        Image::new_target_texture(SIDE, SIDE, wgpu::TextureFormat::Rgba8UnormSrgb, None);
+    image.texture_descriptor.usage |= wgpu::TextureUsages::COPY_SRC;
+    let target = world.resource_mut::<Assets<Image>>().add(image);
+    world.spawn((
+        Camera3d::default(),
+        Hdr,
+        DepthPrepass,
+        Tonemapping::None,
+        DebandDither::Disabled,
+        RenderTarget::Image(target.clone().into()),
+        FroxelConfig {
+            screen_width: SIDE,
+            screen_height: SIDE,
+            ..default()
+        },
+        Projection::Perspective(PerspectiveProjection {
+            fov: 35.0_f32.to_radians(),
+            ..default()
+        }),
+        Transform::from_xyz(0.0, 5.4, 7.2).looking_at(Vec3::ZERO, Vec3::Y),
+    ));
+    world.spawn((
+        DirectionalLight {
+            shadow_maps_enabled: true,
+            illuminance: 10000.,
+            ..default()
+        },
+        Transform::default().looking_to(Vec3::new(-1., -1., 0.), Vec3::Z),
+        CascadeShadowConfigBuilder {
+            first_cascade_far_bound: 10.,
+            overlap_proportion: 0.2,
+            ..default()
+        }
+        .build(),
+        FroxelConfig {
+            screen_width: 2048,
+            screen_height: 2048,
+            ..default()
+        },
+    ));
+
+    // The light projects parallel strips onto the floor at x = -1.5 (opaque)
+    // and x = 0 (strands). The groom center chooses C0 at view depth 7.8.
+    let floor = world
+        .resource_mut::<Assets<Mesh>>()
+        .add(Plane3d::default().mesh().size(50., 50.));
+    let control = world
+        .resource_mut::<Assets<Mesh>>()
+        .add(Cuboid::new(0.9, 0.01, 5.));
+    let mat = world
+        .resource_mut::<Assets<StandardMaterial>>()
+        .add(StandardMaterial::default());
+    world.spawn((Mesh3d(floor), MeshMaterial3d(mat.clone())));
+    world.spawn((
+        Mesh3d(control),
+        MeshMaterial3d(mat),
+        Transform::from_xyz(0.8, 2.3, 0.),
+    ));
+    const N: u32 = 96;
+    world.spawn((
+        Transform::default(),
+        StrandMaterial {
+            min_radius_pixels: 2.,
+            max_radius_pixels: 2.,
+            ..default()
+        },
+        StrandList {
+            vertices: (0..N)
+                .flat_map(|i| {
+                    let x = 1.5 + i as f32 / N as f32;
+                    (0..N).map(move |j| Vec3::new(x, 2., -2.5 + 5. * j as f32 / (N - 1) as f32))
+                })
+                .collect(),
+            strands: (0..N).map(|i| (i * N..i * N + N).collect()).collect(),
+        },
+    ));
+
+    for _ in 0..20 {
+        app.update();
+    }
+    let render = app.sub_app(RenderApp).world();
+    let gpu = render
+        .resource::<RenderAssets<GpuImage>>()
+        .get(target.id())
+        .unwrap();
+    let rgba = readback(render, &[&gpu.texture]);
+    // Rows on either side of the split and throughout the 8..10 blend.
+    for y in [45, 37, 32, 28, 22] {
+        let red = |x: u32| rgba[((y * SIDE + x) * 4) as usize];
+        let opaque = red(15);
+        let strand = red(32);
+        let lit = red(23);
+        assert!(
+            lit > opaque.saturating_add(100),
+            "opaque control at row {y}: {opaque} vs {lit}"
+        );
+        assert!(
+            strand.abs_diff(opaque) < 10,
+            "strand at row {y}: {strand} vs {opaque}"
+        );
     }
 }

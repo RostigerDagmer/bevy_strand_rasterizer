@@ -306,7 +306,8 @@ fn use_prepass_buffers(
     let mut max_segments_in_strand = 0u32;
     let mut shading_texels = 0u32;
     let mut instances = Vec::new();
-    let mut strand_world_centers = Vec::new();
+    shadow_resources.casters.clear();
+    shadow_resources.stamp_targets.clear();
     let mut sorted_geometry: Vec<_> = geometry_query.iter().collect();
     let mut shading_ranges = Vec::with_capacity(sorted_geometry.len());
     sorted_geometry.sort_by_key(|(entity, ..)| entity.index());
@@ -331,7 +332,7 @@ fn use_prepass_buffers(
         max_strands_in_instance = max_strands_in_instance.max(geom.strand_count);
         max_segments_in_strand = max_segments_in_strand.max(geom.max_segments_in_strand);
         let transform = transform.copied().unwrap_or_default();
-        instances.push(StrandInstance {
+        let instance = StrandInstance {
             vertex_id: table_ids.vertex_id,
             index_id: table_ids.index_id,
             meta_id: table_ids.meta_id,
@@ -345,13 +346,18 @@ fn use_prepass_buffers(
             shading_base,
             world_from_local: transform.world_from_local,
             local_from_world: transform.local_from_world,
-        });
+        };
         let local_center = (geom.aabb.min + geom.aabb.max) * 0.5;
-        strand_world_centers.push(
-            transform
+        let half_size = (geom.aabb.max - geom.aabb.min) * 0.5;
+        shadow_resources.casters.push(ShadowCasterBounds {
+            center: instance
                 .world_from_local
                 .transform_point3(local_center.into()),
-        );
+            half_axes: Mat3::from_mat4(instance.world_from_local)
+                * Mat3::from_diagonal(half_size.into()),
+            radius_px: instance.max_radius_pixels,
+        });
+        instances.push(instance);
     }
 
     if total_strands == 0 {
@@ -399,7 +405,7 @@ fn use_prepass_buffers(
     sorted_lights.sort_by_key(|(entity, _)| entity.index());
     for (entity, light) in sorted_lights {
         let cascade_index =
-            select_authoritative_shadow_cascade(main_view, &strand_world_centers, light);
+            select_authoritative_shadow_cascade(main_view, &shadow_resources.casters, light);
         shadow_cascade_by_entity.insert(entity, cascade_index);
         if light.shadow_maps_enabled {
             shadow_texture_base_by_entity.insert(entity, next_shadow_texture_layer);
@@ -414,7 +420,6 @@ fn use_prepass_buffers(
     }
     raster_resources.frustum_ids.clear();
     shadow_resources.light_layer_by_frustum.clear();
-    shadow_resources.stamp_targets.clear();
     let mut shadow_dom_surface_ids: Vec<[u32; 2]> = Vec::new();
     let mut light_layer: u32 = 0;
     let mut frusta: Vec<_> = raster_resources
@@ -440,6 +445,7 @@ fn use_prepass_buffers(
                 shadow_resources.stamp_targets.push(ShadowStampTarget {
                     frustum_id: frustum_id as u32,
                     light_entity: entity,
+                    dom_size: UVec2::new(cfg.screen_width, cfg.screen_height),
                     cascade_index,
                 });
             }
@@ -1194,20 +1200,20 @@ fn use_prepass_buffers(
 
 fn select_authoritative_shadow_cascade(
     main_view: Option<&ExtractedView>,
-    strand_world_centers: &[Vec3],
+    casters: &[ShadowCasterBounds],
     light: &ExtractedDirectionalLight,
 ) -> u32 {
     let Some(view) = main_view else {
         return 0;
     };
-    if strand_world_centers.is_empty() || light.cascade_shadow_config.bounds.is_empty() {
+    if casters.is_empty() || light.cascade_shadow_config.bounds.is_empty() {
         return 0;
     }
 
     let view_from_world = view.world_from_view.to_matrix().inverse();
-    let max_depth = strand_world_centers
+    let max_depth = casters
         .iter()
-        .map(|center| -view_from_world.transform_point3(*center).z)
+        .map(|caster| -view_from_world.transform_point3(caster.center).z)
         .filter(|depth| depth.is_finite() && *depth >= 0.0)
         .fold(0.0_f32, f32::max);
 

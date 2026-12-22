@@ -6,7 +6,7 @@ use bevy::{
         LightEntity, LightMeta, ShadowView, ViewLightEntities, ViewLightsUniformOffset,
         ViewShadowBindings,
     },
-    prelude::Entity,
+    prelude::{Entity, Mat4, Vec4Swizzles},
     render::{
         render_resource::{ImageSubresourceRange, PipelineCache, TextureAspect},
         renderer::{RenderContext, RenderDevice, ViewQuery},
@@ -19,9 +19,9 @@ use crate::pipelines::{
     prepass::StrandPrepassResources,
     raster::StrandRasterizerResources,
     shadows::{
-        ShadowStampParams, StrandShadowPipeline, StrandShadowResources,
-        create_shadow_stamp_bind_group, create_strand_shadow_bind_group,
-        create_vsms_table_bind_group, run_shadow_pass, run_shadow_stampback_pass,
+        StrandShadowPipeline, StrandShadowResources, create_shadow_stamp_bind_group,
+        create_strand_shadow_bind_group, create_vsms_table_bind_group, run_shadow_pass,
+        run_shadow_stampback_pass,
     },
 };
 use wgpu::util::BufferInitDescriptor;
@@ -165,60 +165,73 @@ pub fn strand_shadow_rasterizer_pass(
         if target.frustum_id >= prepass_resources.frustum_count {
             continue;
         }
-        let Some((shadow_view, extracted_view)) =
-            view_light_entities.lights.iter().find_map(|entity| {
-                let light_entity = world.get::<LightEntity>(*entity)?;
-                let LightEntity::Directional {
-                    light_entity,
-                    cascade_index,
-                } = light_entity
-                else {
-                    return None;
-                };
-                if *light_entity == target.light_entity
-                    && *cascade_index as u32 == target.cascade_index
-                {
-                    Some((
-                        world.get::<ShadowView>(*entity)?,
-                        world.get::<ExtractedView>(*entity)?,
-                    ))
-                } else {
-                    None
-                }
-            })
+        let cascades = view_light_entities.lights.iter().filter_map(|entity| {
+            let LightEntity::Directional {
+                light_entity,
+                cascade_index,
+            } = world.get::<LightEntity>(*entity)?
+            else {
+                return None;
+            };
+            if *light_entity != target.light_entity {
+                return None;
+            }
+            let view = world.get::<ExtractedView>(*entity)?;
+            Some((
+                *cascade_index as u32,
+                view.clip_from_world?,
+                view.viewport.zw(),
+                world.get::<ShadowView>(*entity)?,
+            ))
+        });
+        let Some((_, source, _, _)) = cascades
+            .clone()
+            .find(|(index, ..)| *index == target.cascade_index)
         else {
             continue;
         };
-        let params = ShadowStampParams {
-            frustum_id: target.frustum_id,
-            target_width: extracted_view.viewport.z,
-            target_height: extracted_view.viewport.w,
-            _pad2: 0,
-        };
-        let params_buffer = render_device.create_buffer_with_data(&BufferInitDescriptor {
-            label: Some("strand_shadow_stampback_params"),
-            contents: bytemuck::bytes_of(&params),
-            usage: bevy::render::render_resource::BufferUsages::UNIFORM,
-        });
-        let Some(stamp_bind_group) = create_shadow_stamp_bind_group(
-            render_device,
-            shadow_pipeline,
-            prepass_resources,
-            &params_buffer,
-        ) else {
+        let bounds = target.dom_bounds(source, &shadow_resources.casters);
+        if bounds.is_empty() {
             continue;
-        };
-        run_shadow_stampback_pass(
-            &mut render_context,
-            pipeline_cache,
-            shadow_pipeline,
-            depth_sample_bind_group,
-            &depth_table_bind_group,
-            &stamp_bind_group,
-            shadow_view
-                .depth_attachment
-                .depth_stencil_views
-                .attachment_view(),
-        );
+        }
+        let world_from_dom = source.inverse();
+        for (index, destination, size, shadow_view) in cascades {
+            // Keep the source grid exact. Roundoff here would expand integral
+            // footprints by a texel on the most frequently sampled cascade.
+            let relative = if index == target.cascade_index {
+                Mat4::IDENTITY
+            } else {
+                destination * world_from_dom
+            };
+            let Some((params, scissor)) = target.stamp(bounds, relative, size) else {
+                continue;
+            };
+            let params_buffer = render_device.create_buffer_with_data(&BufferInitDescriptor {
+                label: Some("strand_shadow_stampback_params"),
+                contents: bytemuck::bytes_of(&params),
+                usage: bevy::render::render_resource::BufferUsages::UNIFORM,
+            });
+            let Some(stamp_bind_group) = create_shadow_stamp_bind_group(
+                render_device,
+                shadow_pipeline,
+                prepass_resources,
+                &params_buffer,
+            ) else {
+                continue;
+            };
+            run_shadow_stampback_pass(
+                &mut render_context,
+                pipeline_cache,
+                shadow_pipeline,
+                depth_sample_bind_group,
+                &depth_table_bind_group,
+                &stamp_bind_group,
+                shadow_view
+                    .depth_attachment
+                    .depth_stencil_views
+                    .attachment_view(),
+                scissor,
+            );
+        }
     }
 }

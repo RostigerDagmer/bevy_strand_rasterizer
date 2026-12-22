@@ -42,6 +42,7 @@ pub struct StrandShadowResources {
     pub light_entity_by_layer: Vec<Entity>,
     pub dom_vsms_proxies: HashMap<Entity, (Entity, Entity)>, // (opacity_proxy, depth_proxy)
     pub stamp_targets: Vec<ShadowStampTarget>,
+    pub casters: Vec<ShadowCasterBounds>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -49,6 +50,78 @@ pub struct ShadowStampTarget {
     pub frustum_id: u32,
     pub light_entity: Entity,
     pub cascade_index: u32,
+    pub dom_size: UVec2,
+}
+
+/// World-space oriented box, including nonuniform instance scale in the half axes.
+pub struct ShadowCasterBounds {
+    pub center: Vec3,
+    pub half_axes: Mat3,
+    pub radius_px: f32,
+}
+
+impl ShadowStampTarget {
+    /// Union in DOM texels. Project each groom before unioning so a rotated light
+    /// doesn't inflate the bounds of the entire scene. Only live DOM texels cast.
+    pub fn dom_bounds(&self, clip_from_world: Mat4, casters: &[ShadowCasterBounds]) -> Rect {
+        let size = self.dom_size.as_vec2();
+        let mut bounds = Rect::EMPTY;
+        for caster in casters {
+            let ndc = clip_from_world.transform_point3(caster.center);
+            let center = (ndc.truncate() * Vec2::new(0.5, -0.5) + 0.5) * size;
+            let axes = Mat3::from_mat4(clip_from_world) * caster.half_axes;
+            let extent = axes.x_axis.abs() + axes.y_axis.abs() + axes.z_axis.abs();
+            // Include the strand radius, endpoint quantization and edge texels.
+            let half = extent.truncate() * 0.5 * size + (caster.radius_px + 1.0);
+            let groom = Rect::from_center_half_size(center, half)
+                .intersect(Rect::from_corners(Vec2::ZERO, size));
+            if !groom.is_empty() {
+                bounds = bounds.union(groom);
+            }
+        }
+        bounds
+    }
+
+    /// Directional cascades share a light basis. Map destination pixel edges to
+    /// source texel edges, and source reverse-Z to destination reverse-Z.
+    pub fn stamp(
+        &self,
+        bounds: Rect,
+        target_from_dom: Mat4,
+        target_size: UVec2,
+    ) -> Option<(ShadowStampParams, URect)> {
+        let size = target_size.as_vec2();
+        let scale = Vec2::new(target_from_dom.x_axis.x, target_from_dom.y_axis.y);
+        let translation = target_from_dom.w_axis.xy();
+        let offset = (Vec2::ONE - scale + translation * Vec2::new(1.0, -1.0)) * 0.5 * size;
+        let dom_scale = self.dom_size.as_vec2() / (scale * size);
+        if bounds.is_empty()
+            || !target_from_dom.is_finite()
+            || !dom_scale.is_finite()
+            || dom_scale.min_element() <= 0.0
+            || target_from_dom.z_axis.z <= 0.0
+        {
+            return None;
+        }
+        // Round outwards in both grids so every partial footprint is covered.
+        let min = (bounds.min.floor() / dom_scale + offset)
+            .floor()
+            .max(Vec2::ZERO);
+        let max = (bounds.max.ceil() / dom_scale + offset).ceil().min(size);
+        if min.cmpge(max).any() {
+            return None;
+        }
+        let scissor = URect::from_corners(min.as_uvec2(), max.as_uvec2());
+        let params = ShadowStampParams {
+            dom_scale,
+            dom_offset: -offset * dom_scale,
+            depth_scale: target_from_dom.z_axis.z,
+            depth_offset: target_from_dom.w_axis.z,
+            frustum_id: self.frustum_id,
+            _pad: 0,
+        };
+        Some((params, scissor))
+    }
 }
 
 #[derive(Resource)]
@@ -287,10 +360,12 @@ impl FromWorld for StrandShadowPipeline {
 #[derive(Clone, Copy, ShaderType, bytemuck::Pod, bytemuck::Zeroable)]
 #[repr(C)]
 pub struct ShadowStampParams {
+    pub dom_scale: Vec2,
+    pub dom_offset: Vec2,
+    pub depth_scale: f32,
+    pub depth_offset: f32,
     pub frustum_id: u32,
-    pub target_width: u32,
-    pub target_height: u32,
-    pub _pad2: u32,
+    pub _pad: u32,
 }
 
 pub fn update_strand_shadow_pipeline(
@@ -458,7 +533,7 @@ pub fn update_strand_shadow_pipeline(
             depth_stencil: Some(DepthStencilState {
                 format: CORE_3D_DEPTH_FORMAT,
                 depth_write_enabled: Some(true),
-                depth_compare: Some(CompareFunction::Always),
+                depth_compare: Some(CompareFunction::GreaterEqual),
                 stencil: StencilState::default(),
                 bias: DepthBiasState::default(),
             }),
@@ -615,6 +690,7 @@ pub fn run_shadow_stampback_pass(
     depth_table_bind_group: &BindGroup,
     stamp_bind_group: &BindGroup,
     target_view: &TextureView,
+    scissor: URect,
 ) {
     let Some(pipeline_id) = pipeline.stampback_pipeline else {
         warn!("Shadow stampback pipeline id not ready");
@@ -647,6 +723,12 @@ pub fn run_shadow_stampback_pass(
         multiview_mask: None,
     });
     pass.set_render_pipeline(stamp_pipeline);
+    pass.set_scissor_rect(
+        scissor.min.x,
+        scissor.min.y,
+        scissor.width(),
+        scissor.height(),
+    );
     pass.set_bind_group(
         layouts::shadow_stampback::STAMP_GROUP as usize,
         stamp_bind_group,
@@ -741,4 +823,62 @@ pub fn run_shadow_pass(
     let span = diagnostics.time_span(&mut pass, "strand_shadow_rasterizer/rasterize");
     pass.dispatch_workgroups_indirect(raster_tile_run_dispatch_args, 0);
     span.end(&mut pass);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SOURCE: ShadowStampTarget = ShadowStampTarget {
+        frustum_id: 3,
+        light_entity: Entity::PLACEHOLDER,
+        cascade_index: 1,
+        dom_size: UVec2::new(128, 64),
+    };
+
+    #[test]
+    fn stamp_maps_pixel_edges_and_reverse_z_between_cascades() {
+        let size = UVec2::new(64, 32);
+        let bounds = Rect::new(1.5, 2.5, 19.5, 24.5);
+        let (same, scissor) = SOURCE.stamp(bounds, Mat4::IDENTITY, size).unwrap();
+        assert_eq!(scissor, URect::new(0, 1, 10, 13));
+        assert_eq!(same.dom_scale, Vec2::splat(2.0));
+        assert_eq!(same.dom_offset, Vec2::ZERO);
+
+        // A smaller footprint shifted toward the top right in target space.
+        let relative = Mat4::from_scale_rotation_translation(
+            Vec3::new(0.5, 0.5, 0.25),
+            Quat::IDENTITY,
+            Vec3::new(0.5, 0.25, 0.125),
+        );
+        let (params, scissor) = SOURCE.stamp(bounds, relative, size).unwrap();
+        assert_eq!(scissor, URect::new(32, 4, 37, 11));
+        assert_eq!(params.dom_scale, Vec2::splat(4.0));
+        assert_eq!(
+            scissor.min.as_vec2() * params.dom_scale + params.dom_offset,
+            Vec2::ZERO
+        );
+        assert_eq!(0.5 * params.depth_scale + params.depth_offset, 0.25);
+        assert!(
+            SOURCE
+                .stamp(bounds, Mat4::from_translation(3.0 * Vec3::X), size)
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn stamp_clips_rotated_grooms_to_the_dom_before_union() {
+        let caster = ShadowCasterBounds {
+            center: Vec3::new(-1., 0., 0.5),
+            half_axes: Mat3::from_cols(Vec3::Y * 0.5, Vec3::X * 0.125, Vec3::Z),
+            radius_px: 2.,
+        };
+        let outside = ShadowCasterBounds {
+            center: Vec3::X * 2.0,
+            ..caster
+        };
+        let bounds = SOURCE.dom_bounds(Mat4::IDENTITY, &[caster, outside]);
+        assert_eq!(bounds, Rect::new(0., 13., 11., 51.));
+        assert!(SOURCE.dom_bounds(Mat4::IDENTITY, &[]).is_empty());
+    }
 }

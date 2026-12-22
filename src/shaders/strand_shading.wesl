@@ -249,7 +249,8 @@ fn sample_shadow_dom_visibility(p_world: vec3<f32>, light_layer: u32) -> f32 {
 
     let opacity_px = vec2<i32>(i32(px.x % opacity_page_size.x), i32(px.y % opacity_page_size.y));
     let depth_px = vec2<i32>(i32(px.x % depth_page_size.x), i32(px.y % depth_page_size.y));
-    let z0 = textureLoad(shadow_depth_maps[i32(depth_entry.physical_index)], depth_px, 0, 0).x;
+    // The sign marks opaque-only depth for stampback. Both kinds shade strands.
+    let z0 = abs(textureLoad(shadow_depth_maps[i32(depth_entry.physical_index)], depth_px, 0, 0).x);
     if z0 <= 0.0 {
         return 1.0;
     }

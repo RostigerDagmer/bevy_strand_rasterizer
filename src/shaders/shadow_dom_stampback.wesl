@@ -27,10 +27,12 @@ struct FrustumDesc {
 }
 
 struct StampParams {
+    dom_scale: vec2<f32>,
+    dom_offset: vec2<f32>,
+    depth_scale: f32,
+    depth_offset: f32,
     frustum_id: u32,
-    target_width: u32,
-    target_height: u32,
-    _pad2: u32,
+    _pad: u32,
 }
 
 @group(constants::STAMP_GROUP) @binding(constants::FRUSTUM_TABLE) var<storage, read> frustum_table: array<FrustumDesc>;
@@ -82,13 +84,6 @@ fn fragment(@builtin(position) position: vec4<f32>) -> @builtin(frag_depth) f32 
     if frustum.kind != 1u {
         discard;
     }
-    if params.target_width == 0u || params.target_height == 0u {
-        discard;
-    }
-    let target_px = vec2<u32>(u32(position.x), u32(position.y));
-    if target_px.x >= params.target_width || target_px.y >= params.target_height {
-        discard;
-    }
     if frustum.screen_width == 0u || frustum.screen_height == 0u {
         discard;
     }
@@ -102,15 +97,16 @@ fn fragment(@builtin(position) position: vec4<f32>) -> @builtin(frag_depth) f32 
         discard;
     }
 
-    let dom_min = vec2<u32>(
-        min((target_px.x * frustum.screen_width) / params.target_width, frustum.screen_width - 1u),
-        min((target_px.y * frustum.screen_height) / params.target_height, frustum.screen_height - 1u),
-    );
-    let dom_max = vec2<u32>(
-        min(((target_px.x + 1u) * frustum.screen_width + params.target_width - 1u) / params.target_width, frustum.screen_width),
-        min(((target_px.y + 1u) * frustum.screen_height + params.target_height - 1u) / params.target_height, frustum.screen_height),
-    );
+    // A destination texel can straddle multiple DOM texels and virtual pages.
+    // Clip the footprint before conversion to unsigned coordinates.
+    let size = vec2<f32>(f32(frustum.screen_width), f32(frustum.screen_height));
+    let edge = floor(position.xy);
+    let lo = edge * params.dom_scale + params.dom_offset;
+    let hi = (edge + 1.0) * params.dom_scale + params.dom_offset;
+    let dom_min = vec2<u32>(clamp(floor(lo), vec2<f32>(0.0), size));
+    let dom_max = vec2<u32>(clamp(ceil(hi), vec2<f32>(0.0), size));
 
+    // Negative texels represent opaque-only hits, already present in Bevy.
     var z = 0.0;
     for (var y = dom_min.y; y < dom_max.y; y = y + 1u) {
         for (var x = dom_min.x; x < dom_max.x; x = x + 1u) {
@@ -120,5 +116,11 @@ fn fragment(@builtin(position) position: vec4<f32>) -> @builtin(frag_depth) f32 
     if z <= 0.0 {
         discard;
     }
-    return z;
+    let target_z = z * params.depth_scale + params.depth_offset;
+    if target_z <= 0.0 {
+        discard;
+    }
+    // Like directional shadow depth clamping, keep casters in front of the
+    // target near plane. They still occlude receivers inside that cascade.
+    return min(target_z, 1.0);
 }
