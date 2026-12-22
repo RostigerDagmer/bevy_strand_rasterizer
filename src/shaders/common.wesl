@@ -264,3 +264,8 @@ fn canonical_min_mask(v: vec3<f32>) -> vec3<bool> {
 fn l_and(v1: vec3<bool>, v2: vec3<bool>) -> vec3<bool> {
     return vec3<bool>(v1.x && v2.x, v1.y && v2.y, v1.z && v2.z);
 }
+
+// Matches atlas_extent. The final row and single-row width can be shorter.
+fn shading_atlas_coord(idx: u32, side: u32) -> vec3<i32> {
+    return vec3<i32>(i32(idx % side), i32((idx / side) % side), i32(idx / (side * side)));
+}

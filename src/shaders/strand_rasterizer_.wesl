@@ -2,7 +2,7 @@ import bevy_render::view::View;
 
 import bevy_pbr::render::mesh_view_types as types;
 // #import strand_software_rasterizer::shaders::spline::{ intersect_catmull_rom_spline_3d, closest_point };
-import strand_software_rasterizer::shaders::common::{ DOM_GAMMA, is_valid_ptr, find_clip_bounds, world_to_screen, world_to_screen_aabbnorm, world_to_screen_raw, screen_to_world_raw, screen_to_world, calculate_froxel_index, normalize_depth01, };
+import strand_software_rasterizer::shaders::common::{ shading_atlas_coord, DOM_GAMMA, is_valid_ptr, find_clip_bounds, world_to_screen, world_to_screen_aabbnorm, world_to_screen_raw, screen_to_world_raw, screen_to_world, calculate_froxel_index, normalize_depth01, };
 import strand_software_rasterizer::shaders::types::{
     Aabb,
     DevicePtr,
@@ -211,9 +211,6 @@ fn get_material_by_index(material_id: u32, material_idx: u32) -> StrandMaterial 
     return materials[material_ptr.slab].mats[material_base + material_idx];
 }
 
-fn shading_atlas_coord(linear_idx: u32, dims: vec2<u32>) -> vec2<i32> {
-    return vec2<i32>(i32(linear_idx % dims.x), i32(linear_idx / dims.x));
-}
 
 fn strand_radius_pixels(material: StrandMaterial, depth_key: f32) -> f32 {
     let min_radius = max(material.min_radius_pixels, 1e-4);
@@ -492,9 +489,6 @@ fn rasterize_strands(
         var found_z0 = false;
         for (var work_idx = work_base; work_idx < work_end; work_idx = work_idx + 1u) {
             let work_item = raster_work_queue.items[work_idx];
-            if work_item.frustum_id != active_frustum_id || work_item.screen_tile_id != run.screen_tile_id {
-                continue;
-            }
             var work_item_hit = false;
             let ref_end = min(work_item.seg_ref_base + work_item.seg_ref_count, arrayLength(&fine_seg_refs.refs));
             for (var ref_idx = work_item.seg_ref_base; ref_idx < ref_end; ref_idx = ref_idx + 1u) {
@@ -556,9 +550,6 @@ fn rasterize_strands(
 
         for (var work_idx = work_base; work_idx < work_end; work_idx = work_idx + 1u) {
             let work_item = raster_work_queue.items[work_idx];
-            if work_item.frustum_id != active_frustum_id || work_item.screen_tile_id != run.screen_tile_id {
-                continue;
-            }
             let ref_end = min(work_item.seg_ref_base + work_item.seg_ref_count, arrayLength(&fine_seg_refs.refs));
             for (var ref_idx = work_item.seg_ref_base + depth_worker; ref_idx < ref_end; ref_idx = ref_idx + SHADOW_DEPTH_WORKERS) {
                     let seg_ref = fine_seg_refs.refs[ref_idx];
@@ -795,8 +786,6 @@ fn rasterize_strands(
     let tile_pixel_count = active_config.froxel_size_x * active_config.froxel_size_y;
     let work_base = run.work_base;
     let work_end = min(work_base + run.work_count, arrayLength(&raster_work_queue.items));
-    let shading_dims = textureDimensions(shading_buffer, 0);
-    let shading_layers = textureNumLayers(shading_buffer);
 
     // TODO: use tile-local/shared reductions so a subgroup can cooperate on
     // heavy pixels instead of assigning independent pixels to lanes only.
@@ -825,9 +814,6 @@ fn rasterize_strands(
                         continue;
                     }
                     let instance = strand_instances[inst_id];
-                    if inst_id >= shading_layers {
-                        continue;
-                    }
 
                     let V = get_segment_vertices_from_index(instance.world_from_local, instance.vertex_id, instance.index_id, seg_ref.seg_id);
                     let v0_world = V[0];
@@ -855,25 +841,11 @@ fn rasterize_strands(
                         let clip1 = camera_clip_from_world * v1_world;
                         let t_world = perspective_correct_line_t(t, clip0.w, clip1.w);
                         let p_world = mix(v0_world.xyz, v1_world.xyz, t_world);
-                        let shading_capacity = shading_dims.x * shading_dims.y;
-                        let shade_idx0 = seg_ref.seg_id;
-                        let shade_idx1 = min(shade_idx0 + 1u, shading_capacity - 1u);
-                        var shaded0 = mat.absorption_color;
-                        var shaded1 = mat.absorption_color;
-                        if shade_idx0 < shading_capacity {
-                            shaded0 = textureLoad(
-                                shading_buffer,
-                                shading_atlas_coord(shade_idx0, shading_dims),
-                                i32(inst_id),
-                                0,
-                            );
-                            shaded1 = textureLoad(
-                                shading_buffer,
-                                shading_atlas_coord(shade_idx1, shading_dims),
-                                i32(inst_id),
-                                0,
-                            );
-                        }
+                        let atlas_idx = instance.shading_base + seg_ref.seg_id;
+                        let start_coord = shading_atlas_coord(atlas_idx, MAX_TEXTURE_EXT);
+                        let end_coord = shading_atlas_coord(atlas_idx + 1u, MAX_TEXTURE_EXT);
+                        let shaded0 = textureLoad(shading_buffer, start_coord.xy, start_coord.z, 0);
+                        let shaded1 = textureLoad(shading_buffer, end_coord.xy, end_coord.z, 0);
                         let shaded = mix(shaded0, shaded1, t_world);
                         let shadow_visibility = sample_shadow_visibility(p_world);
                         let hair_fragment = vec4<f32>(shaded.rgb * shadow_visibility, shaded.a * coverage);

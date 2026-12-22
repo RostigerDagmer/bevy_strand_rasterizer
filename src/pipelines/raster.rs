@@ -205,7 +205,7 @@ impl StrandRasterizerPipeline {
                     binding: layouts::rasterizer::SHADOW_HISTORY_TEXTURE,
                     visibility: ShaderStages::COMPUTE,
                     ty: BindingType::Texture {
-                        sample_type: TextureSampleType::Float { filterable: false },
+                        sample_type: TextureSampleType::Uint,
                         view_dimension: TextureViewDimension::D2Array,
                         multisampled: false,
                     },
@@ -406,9 +406,7 @@ pub fn create_strand_raster_bind_group(
         .as_ref()
         .ok_or(())?;
     let shading_texture = shading_resources.output_texture.as_ref().ok_or(())?;
-    let shadow_history_idx = shading_resources
-        .shadow_history_index
-        .load(std::sync::atomic::Ordering::Relaxed) as usize;
+    let shadow_history_idx = shading_resources.history_index();
     let shadow_history_texture = shading_resources.shadow_history_textures[shadow_history_idx]
         .as_ref()
         .ok_or(())?;

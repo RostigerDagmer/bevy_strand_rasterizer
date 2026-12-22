@@ -111,3 +111,21 @@ The split squirrel used 3840×2160, an 8192² strand light grid, density 2, Vulk
 | 8× | 4,814,467 → 2,436,979 | 63,545 → 32,361 | 6.80 → 4.23 | 1.06 → 0.98 | 14.04 → 10.21 |
 
 Separate counter runs used 35 warmup frames and 20 samples. Segment scatter and page CSR matched on all per-frustum counter medians. At 8× the camera still assigns 32,361 references to one workgroup, which helps explain why it takes longer than at 4×. Raw JSON is in the ignored directory `benchmark-results/tile-ownership-2026-12-22/` in this checkout. The `t` and `csr` suffixes mark counter runs.
+
+## Shadow binning and packed storage
+
+On 23 December 2026 the split squirrel was measured against the tile ownership renderer at `dfadbb8`. The release headless harness used a 1920×2160 camera, 8192² strand light grid, 4096² Bevy directional map, density 0.25, shadow keep 0.35 and segment scatter. These settings match the interactive example's shadow sizes and the tested slider values. The harness has its own static camera, light and materials. The GPU was an RTX 5090 running Vulkan 620.85.02.
+
+The table reports the median of three run medians in milliseconds, 100 warmup frames and 100 measured frames per run, telemetry disabled. Each pair shows the baseline followed by the updated renderer. Prepass sums the stage medians and includes both clear dispatches.
+
+| Distance | App interval | Camera raster | Shadow raster | Prepass | Prepass clears |
+|---|---:|---:|---:|---:|---:|
+| 1× | 17.53 → 14.38 | 4.15 → 4.01 | 2.81 → 1.25 | 5.43 → 4.33 | 0.654 → 0.026 |
+| 4× | 6.79 → 5.11 | 1.24 → 1.17 | 0.81 → 0.31 | 1.60 → 0.82 | 0.653 → 0.021 |
+
+- **Shadow binning** uses one segment range per nonempty XY tile. The first raster pass finds the nearest covered depth across the whole range. The second pass accumulates transmittance in the deep opacity map (DOM). The camera retains its depth ordering. At 1×, both backends scheduled the same 4,889,289 shadow references in 16,064 ranges, down from 447,693 ranges.
+- **Page initialization** clears the allocation counter and uses the existing page prefix dispatch dimensions to initialize the allocated count pages for segment scatter. Page CSR overwrites all counters itself. This saves bandwidth while retaining the existing page capacity.
+- **Shading and history** share a linear address space with one texel per index. The layout stays fixed while the ordered geometry set stays fixed. A layout change invalidates both histories, including same-sized replacements. Each history texel packs 16 bits of visibility and a 16-bit dispatch stamp. A skipped dispatch invalidates the segment's history, and both textures are cleared before stamp reuse.
+- **Work items** contain only the reference base and count. The run carries the tile and frustum. The 8-byte records reuse the storage previously occupied by 12-byte owners. For this workload the shared queue requests 768 MiB instead of 1,024 MiB. The shading and history textures request 76.875 MiB instead of 944.0625 MiB. These estimates exclude driver padding and physical residency effects.
+
+The GPU regression above now checks two geometries, repeated backend changes and empty views. A separate capture harness copied resident shadow textures after 30 frames with resident opacity pages. For each backend, all 3,997,696 depth samples across 61 pages matched the original renderer exactly. The largest absolute difference across 47,972,352 opacity samples was 1.79 × 10⁻⁷. The comparison used virtual tile coordinates to match pages. The local timing JSON, capture harness patches and summary are in the ignored `benchmark-results/shadow-atlas-2026-12-23/` directory.

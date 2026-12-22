@@ -63,7 +63,7 @@ struct StrandInstance {
     material_id: u32,
     min_radius_pixels: f32,
     max_radius_pixels: f32,
-    pad_c: u32,
+    shading_base: u32,
     world_from_local: mat4x4<f32>,
     local_from_world: mat4x4<f32>,
 }

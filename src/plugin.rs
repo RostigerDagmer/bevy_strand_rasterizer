@@ -45,7 +45,7 @@ use crate::{
         task_contract::{
             BINNING_POOL_CHUNK_SIZE, BINNING_POOL_MAX_CHUNKS, BINNING_POOL_MIN_CHUNKS,
             BINNING_POOL_NUM_HEADS, FinePageMeta, FineSegRef, QUEUE_HEADER_WORDS, RasterTileRun,
-            RasterWorkItem,
+            RasterWorkItem, TileOwner,
         },
         tile_debug::*,
     },
@@ -304,21 +304,32 @@ fn use_prepass_buffers(
     let mut total_segment_budget = 0u32;
     let mut max_strands_in_instance = 0u32;
     let mut max_segments_in_strand = 0u32;
-    let mut max_shading_texels_in_instance = 0u32;
+    let mut shading_texels = 0u32;
     let mut instances = Vec::new();
     let mut strand_world_centers = Vec::new();
     let mut sorted_geometry: Vec<_> = geometry_query.iter().collect();
+    let mut shading_ranges = Vec::with_capacity(sorted_geometry.len());
     sorted_geometry.sort_by_key(|(entity, ..)| entity.index());
-    for (_entity, geom, transform, material) in sorted_geometry {
+    for (entity, geom, transform, material) in sorted_geometry {
         let Some(table_ids) = strand_asset_table_ids(geom, &storage_buffers) else {
             continue;
         };
+        let shading_base = shading_texels;
+        let Some(end) = shading_base.checked_add(geom.index_count) else {
+            error_once!("Strand shading atlas exceeds the 32-bit texel address space");
+            continue;
+        };
+        shading_texels = end;
+        shading_ranges.push(ShadingRange {
+            entity,
+            geometry: geom.geos.id(),
+            len: geom.index_count,
+        });
         total_strands = total_strands.saturating_add(geom.strand_count);
         total_segment_budget =
             total_segment_budget.saturating_add(geom.index_count.saturating_sub(geom.strand_count));
         max_strands_in_instance = max_strands_in_instance.max(geom.strand_count);
         max_segments_in_strand = max_segments_in_strand.max(geom.max_segments_in_strand);
-        max_shading_texels_in_instance = max_shading_texels_in_instance.max(geom.index_count);
         let transform = transform.copied().unwrap_or_default();
         instances.push(StrandInstance {
             vertex_id: table_ids.vertex_id,
@@ -331,7 +342,7 @@ fn use_prepass_buffers(
                 .max_radius_pixels
                 .max(material.min_radius_pixels)
                 .max(1e-4),
-            pad2: 0,
+            shading_base,
             world_from_local: transform.world_from_local,
             local_from_world: transform.local_from_world,
         });
@@ -363,12 +374,6 @@ fn use_prepass_buffers(
         .next_power_of_two()
         .max(prepass_capacity);
     let instance_count = instances.len() as u32;
-    let needs_shading_realloc = shading_resources.output_texture.is_none()
-        || shading_resources.max_shading_texels_in_instance != Some(max_shading_texels_in_instance)
-        || shading_resources.layer_count != Some(instance_count);
-    shading_resources.strand_count = Some(total_strands);
-    shading_resources.max_shading_texels_in_instance = Some(max_shading_texels_in_instance);
-    shading_resources.layer_count = Some(instance_count);
     let instance_capacity = instance_count.next_power_of_two().max(2048);
     let mut frustum_descs: Vec<GpuFrustumDesc> = Vec::new();
     let mut bucket_base = 0u32;
@@ -567,10 +572,12 @@ fn use_prepass_buffers(
         .saturating_mul(4)
         .next_power_of_two()
         .max(binning_capacity.max(1024));
+    // One scratch owner per potential fine reference. Budget for the
+    // larger header and record so both buffers fit the binding limit.
     let fine_seg_ref_capacity = cap_storage_capacity(
         requested_fine_seg_ref_capacity,
-        std::mem::size_of::<u32>() as u64,
-        std::mem::size_of::<FineSegRef>() as u64,
+        queue_header_bytes,
+        size_of::<FineSegRef>().max(size_of::<TileOwner>()) as u64,
         max_storage_binding_bytes,
     );
     // CSR carries one owner index per accepted reference. Segment scatter
@@ -579,16 +586,11 @@ fn use_prepass_buffers(
         FineBinningBackend::SegmentScatter => 1,
         FineBinningBackend::PageCsr => fine_seg_ref_capacity,
     };
-    let requested_raster_work_capacity = binning_capacity
-        .saturating_mul(2)
-        .next_power_of_two()
-        .max(binning_capacity.max(1024));
-    let raster_work_capacity = cap_storage_capacity(
-        requested_raster_work_capacity,
-        queue_header_bytes,
-        std::mem::size_of::<RasterWorkItem>() as u64,
-        max_storage_binding_bytes,
-    );
+    // After reference fill, reinterpret the owner storage as work items.
+    // Every nonempty cell consumes at least one reference, so this always fits.
+    let scratch_bytes = u64::from(fine_seg_ref_capacity) * size_of::<TileOwner>() as u64;
+    let raster_work_queue_bytes = queue_header_bytes + scratch_bytes;
+    let raster_work_capacity = (scratch_bytes / size_of::<RasterWorkItem>() as u64) as u32;
     let requested_camera_raster_tile_run_capacity =
         camera_fine_depth_tile_count.next_power_of_two().max(1024);
     let camera_raster_tile_run_capacity = cap_storage_capacity(
@@ -717,12 +719,6 @@ fn use_prepass_buffers(
             max_storage_binding_bytes,
         );
         log_storage_capacity_cap(
-            "raster work queue",
-            requested_raster_work_capacity,
-            raster_work_capacity,
-            max_storage_binding_bytes,
-        );
-        log_storage_capacity_cap(
             "camera raster tile run queue",
             requested_camera_raster_tile_run_capacity,
             camera_raster_tile_run_capacity,
@@ -759,9 +755,9 @@ fn use_prepass_buffers(
             ((instance_capacity as u64) + 1) * (std::mem::size_of::<u32>() as u64);
         let strand_instances_bytes =
             (instance_capacity as u64) * (std::mem::size_of::<StrandInstance>() as u64);
-        let chunk_count = raster_work_capacity
-            .max(BINNING_POOL_MIN_CHUNKS)
-            .min(BINNING_POOL_MAX_CHUNKS);
+        let chunk_count = binning_capacity
+            .saturating_mul(2)
+            .clamp(BINNING_POOL_MIN_CHUNKS, BINNING_POOL_MAX_CHUNKS);
         let chunk_stride_bytes =
             (2u64 + BINNING_POOL_CHUNK_SIZE as u64) * std::mem::size_of::<u32>() as u64;
         let chunk_pool_bytes = chunk_count as u64 * chunk_stride_bytes;
@@ -773,11 +769,6 @@ fn use_prepass_buffers(
             (instance_capacity as u64) * (4 * std::mem::size_of::<u32>() as u64);
         let froxel_bucket_heads_bytes =
             (froxel_bucket_capacity as u64) * (std::mem::size_of::<u32>() as u64);
-        // Before work emission the same storage holds 12-byte TileOwner records.
-        // Match the fine reference budget (4 per segment) with 2 x 32-byte
-        // RasterWorkItems per segment, subject to the device binding limit.
-        let raster_work_queue_bytes = (QUEUE_HEADER_WORDS * std::mem::size_of::<u32>()) as u64
-            + (raster_work_capacity as u64) * (std::mem::size_of::<RasterWorkItem>() as u64);
         let camera_raster_tile_run_queue_bytes = (QUEUE_HEADER_WORDS * std::mem::size_of::<u32>())
             as u64
             + (camera_raster_tile_run_capacity as u64)
@@ -1143,27 +1134,7 @@ fn use_prepass_buffers(
             shadow_raster_tile_run_capacity,
         );
     }
-    if needs_shading_realloc {
-        let (texture, view) =
-            create_shading_target_texture(&device, instance_count, max_shading_texels_in_instance);
-        shading_resources.output_texture_resource = Some(texture);
-        shading_resources.output_texture = Some(view);
-        for i in 0..2 {
-            let (history_texture, history_view) = create_shadow_history_texture(
-                &device,
-                instance_count,
-                max_shading_texels_in_instance,
-            );
-            shading_resources.shadow_history_texture_resources[i] = Some(history_texture);
-            shading_resources.shadow_history_textures[i] = Some(history_view);
-        }
-        shading_resources
-            .shadow_history_index
-            .store(0, std::sync::atomic::Ordering::Relaxed);
-        shading_resources
-            .shadow_history_needs_clear
-            .store(true, std::sync::atomic::Ordering::Relaxed);
-    }
+    shading_resources.prepare_atlas(&device, shading_ranges, shading_texels);
     prepass_resources.instance_count = instance_count;
     prepass_resources.max_strands_in_instance = max_strands_in_instance;
     prepass_resources.frustum_count = frustum_descs.len() as u32;

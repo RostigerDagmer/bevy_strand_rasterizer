@@ -72,12 +72,6 @@ fn unpack_binning_frustum(packed: u32) -> u32 {
 struct RasterWorkItem {
     seg_ref_base: u32,
     seg_ref_count: u32,
-    frustum_id: u32,
-    screen_tile_id: u32,
-    depth_key: u32,
-    load_score: u32,
-    page_idx: u32,
-    cell_idx: u32,
 }
 
 struct RasterTileRun {

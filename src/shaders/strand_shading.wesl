@@ -38,6 +38,7 @@ import strand_software_rasterizer::shaders::queues::{
 };
 
 import strand_software_rasterizer::shaders::common::{
+    shading_atlas_coord,
     DOM_GAMMA,
     // PI,
     // PI_HALF,
@@ -97,8 +98,8 @@ struct FrustumDesc {
 @group(constants::SHADING_GROUP) @binding(constants::OUTPUT_TEXTURE) var output_texture: texture_storage_2d_array<rgba8unorm, write>;
 @group(constants::SHADING_GROUP) @binding(constants::STRAND_INSTANCES) var<storage, read> strand_instances: array<StrandInstance>;
 @group(constants::SHADING_GROUP) @binding(constants::SHADOW_DOM_SURFACE_IDS) var<storage, read> shadow_dom_surface_ids: array<vec2<u32>>;
-@group(constants::SHADING_GROUP) @binding(constants::SHADOW_HISTORY_PREV) var shadow_history_prev: texture_2d_array<f32>;
-@group(constants::SHADING_GROUP) @binding(constants::SHADOW_HISTORY_NEXT) var shadow_history_next: texture_storage_2d_array<rgba16float, write>;
+@group(constants::SHADING_GROUP) @binding(constants::SHADOW_HISTORY_PREV) var shadow_history_prev: texture_2d_array<u32>;
+@group(constants::SHADING_GROUP) @binding(constants::SHADOW_HISTORY_NEXT) var shadow_history_next: texture_storage_2d_array<r32uint, write>;
 
 @group(constants::VSMS_OPACITY_WRITE_GROUP) @binding(constants::VSMS_POOL_TEXTURE_BINDING) var shadow_opacity_maps: binding_array<texture_3d<f32> >;
 @group(constants::VSMS_OPACITY_WRITE_GROUP) @binding(constants::VSMS_POOL_SAMPLER_BINDING) var shadow_opacity_sampler: sampler;
@@ -109,10 +110,6 @@ struct FrustumDesc {
 @group(constants::VSMS_OPACITY_TABLE_GROUP) @binding(constants::VSMS_VIRTUAL_PAGE_TABLE_BINDING) var<storage, read> opacity_virtual_pages: array<VirtualPageTableEntry>;
 @group(constants::VSMS_DEPTH_TABLE_GROUP) @binding(constants::VSMS_VIRTUAL_META_BINDING) var<storage, read> depth_virtual_meta: array<VirtualPageTableMetaRow>;
 @group(constants::VSMS_DEPTH_TABLE_GROUP) @binding(constants::VSMS_VIRTUAL_PAGE_TABLE_BINDING) var<storage, read> depth_virtual_pages: array<VirtualPageTableEntry>;
-
-fn shading_atlas_coord(linear_idx: u32, dims: vec2<u32>) -> vec2<i32> {
-    return vec2<i32>(i32(linear_idx % dims.x), i32(linear_idx / dims.x));
-}
 
 // For reference because VsCode wgsl analyzer is broken.
 
@@ -647,25 +644,22 @@ fn shade_strands(
     let material = materials[material_ptr.slab].mats[material_base + task.material_idx];
 
     var accum_color = vec4<f32>(0.0, 0.0, 0.0, material.absorption_color.w);
-    let layer = inst_id;
-    let atlas_dims = textureDimensions(shadow_history_prev, 0);
-    let atlas_idx = seg_idx;
-    let history_coord = shading_atlas_coord(atlas_idx, atlas_dims);
+    let atlas_idx = instance.shading_base + seg_idx;
+    let coord = shading_atlas_coord(atlas_idx, MAX_TEXTURE_EXT);
     let strand_midpoint = mix(v0.xyz, v1.xyz, 0.5);
     let current_scattering_visibility = sample_average_shadow_visibility(strand_midpoint);
-    let previous_scattering_visibility = textureLoad(shadow_history_prev, history_coord, i32(layer), 0).x;
-    let history_valid = previous_scattering_visibility > 0.0;
+    // One word per segment. A zero visibility is a valid fully shadowed
+    // sample. Only the high 16 bits determine temporal validity.
+    let previous = textureLoad(shadow_history_prev, coord.xy, coord.z, 0).x;
+    let previous_scattering_visibility = unpack2x16unorm(previous).x;
+    let history_valid = pc.scan_load_base != 0u && (previous >> 16u) == pc.scan_load_base;
     let scattering_visibility = select(
         current_scattering_visibility,
         mix(current_scattering_visibility, previous_scattering_visibility, 0.88),
         history_valid,
     );
-    textureStore(
-        shadow_history_next,
-        history_coord,
-        i32(layer),
-        vec4<f32>(scattering_visibility, current_scattering_visibility, 0.0, 1.0),
-    );
+    let history = pack2x16unorm(vec2<f32>(scattering_visibility, 0.0)) | ((pc.scan_load_base + 1u) << 16u);
+    textureStore(shadow_history_next, coord.xy, coord.z, vec4<u32>(history, 0u, 0u, 0u));
     let scattering_occlusion = 1.0 - scattering_visibility;
 
     let light_count = lights.n_directional_lights;
@@ -678,7 +672,7 @@ fn shade_strands(
         accum_color += vec4<f32>(c.xyz, 0.0);
     }
 
-    textureStore(output_texture, history_coord, i32(layer), accum_color);
-    let next_atlas_idx = atlas_idx + 1u;
-    textureStore(output_texture, shading_atlas_coord(next_atlas_idx, atlas_dims), i32(layer), accum_color);
+    textureStore(output_texture, coord.xy, coord.z, accum_color);
+    let next = shading_atlas_coord(atlas_idx + 1u, MAX_TEXTURE_EXT);
+    textureStore(output_texture, next.xy, next.z, accum_color);
 }

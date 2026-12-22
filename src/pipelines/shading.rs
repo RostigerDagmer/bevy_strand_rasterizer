@@ -18,7 +18,7 @@ use bevy::{
 };
 use bevy_gpu_paging_allocator::{PAGING_BUFFER_GROUP, PAGING_TABLE_GROUP, compose_pipeline_layout};
 use bevy_vsms::{allocator::VirtualSurfaceRuntime, api::VirtualSurfaceKind};
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU32, Ordering};
 
 use crate::{
     pipelines::{
@@ -31,6 +31,8 @@ use crate::{
 };
 
 pub const SHADING_WORKGROUP_SIZE: u32 = 128;
+// Zero denotes a freshly cleared atlas. Keep an even period for ping-pong parity.
+const HISTORY_PERIOD: u32 = u16::MAX as u32 - 1;
 
 #[derive(Resource, Default)]
 pub struct StrandShadingResources {
@@ -38,11 +40,58 @@ pub struct StrandShadingResources {
     pub output_texture: Option<TextureView>,
     pub shadow_history_texture_resources: [Option<Texture>; 2],
     pub shadow_history_textures: [Option<TextureView>; 2],
-    pub shadow_history_index: AtomicU32,
-    pub shadow_history_needs_clear: AtomicBool,
-    pub strand_count: Option<u32>,
-    pub max_shading_texels_in_instance: Option<u32>,
-    pub layer_count: Option<u32>,
+    // Low bit selects the most recently written texture. Zero invalidates
+    // both histories on the next dispatch, including on atlas layout changes.
+    history_epoch: AtomicU32,
+    ranges: Vec<ShadingRange>,
+}
+
+/// The entity generation and asset identity protect against same-sized
+/// replacements, even when the allocator reuses a GPU table index.
+#[derive(PartialEq, Eq)]
+pub struct ShadingRange {
+    pub entity: Entity,
+    pub geometry: AssetId<crate::allocator::VirtualShaderStorageBuffer>,
+    pub len: u32,
+}
+
+impl StrandShadingResources {
+    pub fn history_index(&self) -> usize {
+        (self.history_epoch.load(Ordering::Relaxed) & 1) as usize
+    }
+
+    pub fn prepare_atlas(&mut self, device: &RenderDevice, ranges: Vec<ShadingRange>, texels: u32) {
+        if self.ranges == ranges {
+            return;
+        }
+        let size = atlas_extent(texels);
+        if self
+            .output_texture_resource
+            .as_ref()
+            .is_none_or(|t| t.size() != size)
+        {
+            let (texture, view) = atlas_texture(
+                device,
+                size,
+                "strand_shading_output",
+                TextureFormat::Rgba8Unorm,
+            );
+            self.output_texture_resource = Some(texture);
+            self.output_texture = Some(view);
+            for i in 0..2 {
+                let (texture, view) = atlas_texture(
+                    device,
+                    size,
+                    "strand_shadow_history",
+                    TextureFormat::R32Uint,
+                );
+                self.shadow_history_texture_resources[i] = Some(texture);
+                self.shadow_history_textures[i] = Some(view);
+            }
+        }
+        self.ranges = ranges;
+        self.history_epoch.store(0, Ordering::Relaxed);
+    }
 }
 
 #[derive(Resource)]
@@ -133,9 +182,7 @@ impl StrandShadingPipeline {
                     binding: layouts::shading::SHADOW_HISTORY_PREV,
                     visibility: ShaderStages::COMPUTE,
                     ty: BindingType::Texture {
-                        sample_type: bevy::render::render_resource::TextureSampleType::Float {
-                            filterable: false,
-                        },
+                        sample_type: bevy::render::render_resource::TextureSampleType::Uint,
                         view_dimension: TextureViewDimension::D2Array,
                         multisampled: false,
                     },
@@ -146,7 +193,7 @@ impl StrandShadingPipeline {
                     visibility: ShaderStages::COMPUTE,
                     ty: BindingType::StorageTexture {
                         access: StorageTextureAccess::WriteOnly,
-                        format: TextureFormat::Rgba16Float,
+                        format: TextureFormat::R32Uint,
                         view_dimension: TextureViewDimension::D2Array,
                     },
                     count: None,
@@ -324,9 +371,7 @@ pub fn create_strand_shading_bind_group(
 ) -> Result<(BindGroup, Vec<u32>), ()> {
     let layout = &pipeline.bind_group_layout;
     let output_texture = shading_resources.output_texture.as_ref().ok_or(())?;
-    let history_read_idx = shading_resources
-        .shadow_history_index
-        .load(Ordering::Relaxed) as usize;
+    let history_read_idx = shading_resources.history_index();
     let history_write_idx = history_read_idx ^ 1usize;
     let shadow_history_prev = shading_resources.shadow_history_textures[history_read_idx]
         .as_ref()
@@ -394,57 +439,36 @@ pub fn create_strand_shading_bind_group(
     ))
 }
 
-pub fn create_shading_target_texture(
-    device: &RenderDevice,
-    layer_count: u32,
-    max_shading_texels_in_instance: u32,
-) -> (Texture, TextureView) {
-    let width = max_shading_texels_in_instance.clamp(1, MAX_TEXTURE_EXTENT);
-    let height = max_shading_texels_in_instance
-        .div_ceil(width)
-        .clamp(1, MAX_TEXTURE_EXTENT);
-    let texture = device.create_texture(&TextureDescriptor {
-        label: Some("strand_shading_output"),
-        size: Extent3d {
-            width,
-            height,
-            depth_or_array_layers: layer_count.max(1),
-        },
-        mip_level_count: 1,
-        sample_count: 1,
-        dimension: TextureDimension::D2,
-        format: TextureFormat::Rgba8Unorm,
-        usage: TextureUsages::STORAGE_BINDING | TextureUsages::TEXTURE_BINDING,
-        view_formats: &[],
-    });
-    let view = texture.create_view(&TextureViewDescriptor {
-        dimension: Some(TextureViewDimension::D2Array),
-        ..Default::default()
-    });
-    (texture, view)
+// Consecutive linear texels may cross rows and array layers, including
+// between the two endpoints of a segment. Only the final row is padded
+// until the atlas grows beyond one full layer.
+fn atlas_extent(texels: u32) -> Extent3d {
+    let side = MAX_TEXTURE_EXTENT;
+    let rows = texels.max(1).div_ceil(side);
+    Extent3d {
+        width: texels.clamp(1, side),
+        height: rows.min(side),
+        depth_or_array_layers: rows.div_ceil(side),
+    }
 }
 
-pub fn create_shadow_history_texture(
+fn atlas_texture(
     device: &RenderDevice,
-    layer_count: u32,
-    max_shading_texels_in_instance: u32,
+    size: Extent3d,
+    label: &'static str,
+    format: TextureFormat,
 ) -> (Texture, TextureView) {
-    let width = max_shading_texels_in_instance.clamp(1, MAX_TEXTURE_EXTENT);
-    let height = max_shading_texels_in_instance
-        .div_ceil(width)
-        .clamp(1, MAX_TEXTURE_EXTENT);
+    let usage = TextureUsages::STORAGE_BINDING | TextureUsages::TEXTURE_BINDING;
+    #[cfg(test)]
+    let usage = usage | TextureUsages::COPY_SRC | TextureUsages::COPY_DST;
     let texture = device.create_texture(&TextureDescriptor {
-        label: Some("strand_shadow_history"),
-        size: Extent3d {
-            width,
-            height,
-            depth_or_array_layers: layer_count.max(1),
-        },
+        label: Some(label),
+        size,
         mip_level_count: 1,
         sample_count: 1,
         dimension: TextureDimension::D2,
-        format: TextureFormat::Rgba16Float,
-        usage: TextureUsages::STORAGE_BINDING | TextureUsages::TEXTURE_BINDING,
+        format,
+        usage,
         view_formats: &[],
     });
     let view = texture.create_view(&TextureViewDescriptor {
@@ -493,10 +517,8 @@ pub fn run_shading_pass(
     };
 
     let encoder = render_context.command_encoder();
-    if resources
-        .shadow_history_needs_clear
-        .swap(false, Ordering::Relaxed)
-    {
+    let previous_epoch = resources.history_epoch.load(Ordering::Relaxed);
+    if previous_epoch == 0 {
         let clear_range = ImageSubresourceRange {
             aspect: TextureAspect::All,
             base_mip_level: 0,
@@ -540,6 +562,8 @@ pub fn run_shading_pass(
     );
 
     let pushconstants = PushConstants {
+        // The shading pass uses this word for the previous visibility stamp.
+        scan_load_base: previous_epoch,
         workgroup_offset: MAX_COMPUTE_WORKGROUPS_PER_DIMENSION
             .saturating_mul(SHADING_WORKGROUP_SIZE),
         ..Default::default()
@@ -548,7 +572,36 @@ pub fn run_shading_pass(
     let span = diagnostics.time_span(&mut pass, "strand_shading/shade");
     pass.dispatch_workgroups_indirect(shading_indirect_args, 0);
     span.end(&mut pass);
+    // Wrap at an even value to preserve ping-pong parity. Clear before
+    // reusing stamp 1 so an old, culled segment cannot pass the test.
     resources
-        .shadow_history_index
-        .fetch_xor(1, Ordering::Relaxed);
+        .history_epoch
+        .store((previous_epoch + 1) % HISTORY_PERIOD, Ordering::Relaxed);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn atlas_packs_across_rows_and_layers() {
+        let side = MAX_TEXTURE_EXTENT;
+        for (texels, width, height, layers) in [
+            (1, 1, 1, 1),
+            (side, side, 1, 1),
+            (side + 1, side, 2, 1),
+            (side * side, side, side, 1),
+            (side * side + 1, side, side, 2),
+            (6_715_575, side, 820, 1),
+        ] {
+            assert_eq!(
+                atlas_extent(texels),
+                Extent3d {
+                    width,
+                    height,
+                    depth_or_array_layers: layers
+                }
+            );
+        }
+    }
 }

@@ -529,7 +529,7 @@ fn append_sparse_froxel_ref(frustum_id: u32, local_froxel_idx: u32, inst_id: u32
     if work_idx >= arrayLength(&raster_work_queue.items) {
         return;
     }
-    raster_work_queue.items[work_idx] = RasterWorkItem(0u, 1u, frustum_id, local_froxel_idx, 0u, 1u, INVALID_PTR, 0u);
+    raster_work_queue.items[work_idx] = RasterWorkItem(0u, 1u);
 
     let prev = atomicExchange(&froxel_bucket_heads[bucket_idx], chunk_idx);
     chunk_store_next(chunk_idx, prev);
@@ -671,6 +671,10 @@ fn emit_coarse_asset_range_for_aabb(inst_id: u32, frustum_id: u32, aabb: Aabb, w
         return false;
     }
 
+    // Keep the visibility result and skip depth interval construction for lights.
+    if frustum.kind == 1u {
+        return true;
+    }
     let coarse_tile_px_x = max(1u, frustum.froxel_size_x * COARSE_FINE_TILE_EXTENT);
     let coarse_tile_px_y = max(1u, frustum.froxel_size_y * COARSE_FINE_TILE_EXTENT);
     let clamped_min = clamp(screen_min, vec2<f32>(0.0, 0.0), vec2<f32>(viewport.z - 1.0, viewport.w - 1.0));
@@ -982,9 +986,7 @@ fn build_depth_warp_lut(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
 
     if interval_count == 0u {
-        for (var i = 0u; i < COARSE_DEPTH_SLICES; i = i + 1u) {
-            coarse_depth_lut[base + i] = CoarseDepthLutEntry(0u, 0u, 0u, 0u);
-        }
+        // The LUT was cleared before this pass. Lights have no intervals.
         return;
     }
 
@@ -1397,16 +1399,23 @@ fn visit_tile(
     }
     let coarse = fine / COARSE_FINE_TILE_EXTENT;
     let tile_idx = frustum.coarse_depth_tile_base + coarse.y * frustum.coarse_tiles_x + coarse.x;
-    let z = (depths.x + depths.y) * 0.5;
-    let coarse_z = coarse_lut_slice_for_depth(tile_idx, z);
-    if coarse_z == INVALID_PTR {
-        return;
+    // Shadow raster reduces the nearest hit across the whole tile, then
+    // accumulates transmittance per DOM slice. Both passes can consume one
+    // contiguous range. Only the camera needs depth-ordered cell ranges.
+    var table_idx = coarse_count_page_table_idx(tile_idx, 0u);
+    var fine_z = 0u;
+    if frustum.kind == 0u {
+        let z = (depths.x + depths.y) * 0.5;
+        let coarse_z = coarse_lut_slice_for_depth(tile_idx, z);
+        if coarse_z == INVALID_PTR {
+            return;
+        }
+        table_idx = coarse_count_page_table_idx(tile_idx, coarse_z);
+        let lut = coarse_depth_lut[table_idx];
+        let z_min = dequantize_depth01(lut.z_min_q);
+        let z_span = max(dequantize_depth01(lut.z_max_q) - z_min, 1.0 / f32(DEPTH_QUANT_MAX));
+        fine_z = u32(clamp((z - z_min) / z_span, 0.0, 0.999999) * f32(COARSE_DEPTH_SLICES));
     }
-    let table_idx = coarse_count_page_table_idx(tile_idx, coarse_z);
-    let lut = coarse_depth_lut[table_idx];
-    let z_min = dequantize_depth01(lut.z_min_q);
-    let z_span = max(dequantize_depth01(lut.z_max_q) - z_min, 1.0 / f32(DEPTH_QUANT_MAX));
-    let fine_z = u32(clamp((z - z_min) / z_span, 0.0, 0.999999) * f32(COARSE_DEPTH_SLICES));
     let xy = fine % COARSE_FINE_TILE_EXTENT;
     let slot = atomicAdd(&owners.count, 1u);
     if slot >= arrayLength(&owners.items) {
@@ -1615,6 +1624,21 @@ fn scatter_page_candidates(@builtin(global_invocation_id) gid: vec3<u32>) {
     if dst < arrayLength(&page_candidates) {
         page_candidates[dst] = idx;
     }
+}
+
+// One workgroup per allocated page, using the same indirect dispatch as
+// prefix_fine_pages. The CSR path already overwrites every cell (including zeros).
+@compute @workgroup_size(COARSE_COUNT_PAGE_SIZE, 1, 1)
+fn clear_fine_pages(
+    @builtin(workgroup_id) wg: vec3<u32>,
+    @builtin(local_invocation_index) cell: u32,
+    @builtin(num_workgroups) dims: vec3<u32>,
+) {
+    let page = wg.y * dims.x + wg.x;
+    if dims.y > 1u && page >= min(atomicLoad(&coarse_count_pages.tail), arrayLength(&fine_page_meta)) {
+        return;
+    }
+    atomicStore(&coarse_count_pages.counts[page * COARSE_COUNT_PAGE_SIZE + cell], 0u);
 }
 
 @compute @workgroup_size(COARSE_COUNT_PAGE_SIZE, 1, 1)
@@ -1939,17 +1963,6 @@ fn build_fine_pages_csr(
     }
 }
 
-fn raster_depth_key(page_table_idx: u32, fine_z: u32) -> u32 {
-    if page_table_idx >= arrayLength(&coarse_depth_lut) {
-        return fine_z;
-    }
-    let lut = coarse_depth_lut[page_table_idx];
-    if lut.virtual_count_q == 0u {
-        return fine_z;
-    }
-    return lut.virtual_start_q + (lut.virtual_count_q * fine_z) / COARSE_DEPTH_SLICES;
-}
-
 fn mark_vsms_request(surface_id: u32, page_tile: vec3<u32>) {
     if surface_id == INVALID_PTR || surface_id >= arrayLength(&vsms_request_meta) {
         return;
@@ -2230,16 +2243,7 @@ fn emit_raster_work(
     if has_work != 0u && tile_run_work_base != INVALID_PTR {
         let write_idx = tile_run_work_base + work_offset;
         if write_idx < arrayLength(&raster_work_queue.items) {
-            raster_work_queue.items[write_idx] = RasterWorkItem(
-                seg_ref_base,
-                seg_ref_count,
-                frustum_id,
-                screen_tile_id,
-                raster_depth_key(page_table_idx, fine_z),
-                seg_ref_count,
-                page_idx,
-                cell_idx,
-            );
+            raster_work_queue.items[write_idx] = RasterWorkItem(seg_ref_base, seg_ref_count);
         }
     }
     workgroupBarrier();

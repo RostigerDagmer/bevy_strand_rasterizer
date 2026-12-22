@@ -83,7 +83,7 @@ pub struct StrandInstance {
     pub material_id: u32,
     pub min_radius_pixels: f32,
     pub max_radius_pixels: f32,
-    pub pad2: u32,
+    pub shading_base: u32,
     pub world_from_local: Mat4,
     pub local_from_world: Mat4,
 }
@@ -98,7 +98,7 @@ impl Default for StrandInstance {
             material_id: 0,
             min_radius_pixels: 0.0,
             max_radius_pixels: 0.0,
-            pad2: 0,
+            shading_base: 0,
             world_from_local: Mat4::IDENTITY,
             local_from_world: Mat4::IDENTITY,
         }

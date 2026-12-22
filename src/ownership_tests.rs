@@ -1,6 +1,9 @@
 //! Compare the actual pre-composite GPU targets to a scalar rasterizer which
 //! visits every line exactly once per pixel, independent of tile or depth bins.
-use crate::{pipelines::raster::StrandRasterizerResources, prelude::*};
+use crate::{
+    pipelines::{raster::StrandRasterizerResources, shading::StrandShadingResources},
+    prelude::*,
+};
 use bevy::{
     camera::{Hdr, RenderTarget},
     core_pipeline::prepass::DepthPrepass,
@@ -8,6 +11,7 @@ use bevy::{
     render::{
         RenderApp, RenderPlugin,
         pipelined_rendering::PipelinedRenderingPlugin,
+        render_resource::Texture,
         renderer::{RenderDevice, RenderQueue},
         settings::{RenderCreation, WgpuFeatures, WgpuSettings},
     },
@@ -35,9 +39,18 @@ const LINES: [[Vec3; 2]; 8] = [
     [Vec3::new(32.0, 32.0, 0.5), Vec3::new(32.0, 32.0, 2.0)],
 ];
 
+// A second geometry uses the same local segment index with a different
+// material. An atlas alias will corrupt one or both lines.
+const SECOND: [Vec3; 2] = [Vec3::new(50.2, 56.5, 1.0), Vec3::new(59.8, 56.5, 1.0)];
+const SECOND_ALPHA: f32 = 192.0 / 255.0;
+
 fn reference(pixel: Vec2, opacity: f32) -> (f32, f32) {
     let (mut alpha, mut depth) = (0.0, 0.0_f32);
-    for [a, b] in LINES {
+    for ([a, b], opacity) in LINES
+        .into_iter()
+        .map(|line| (line, opacity))
+        .chain([(SECOND, SECOND_ALPHA)])
+    {
         let ab = b.truncate() - a.truncate();
         let delta = pixel - a.truncate();
         let t = delta.dot(ab) / ab.length_squared().max(1e-20);
@@ -56,17 +69,22 @@ fn read_targets(world: &World) -> Option<Vec<u8>> {
         targets.output_texture_resource.as_ref()?,
         targets.output_depth_resource.as_ref()?,
     ];
+    Some(readback(world, &textures))
+}
+
+// Each test texture has 4-byte texels and fits in a SIDE × SIDE staging slot.
+fn readback(world: &World, textures: &[&Texture]) -> Vec<u8> {
     let device = world.resource::<RenderDevice>();
     let queue = world.resource::<RenderQueue>();
     let bytes = u64::from(SIDE * SIDE * 4);
     let staging = device.create_buffer(&wgpu::BufferDescriptor {
         label: Some("strand ownership readback"),
-        size: 2 * bytes,
+        size: textures.len() as u64 * bytes,
         usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
         mapped_at_creation: false,
     });
     let mut encoder = device.create_command_encoder(&Default::default());
-    for (i, texture) in textures.into_iter().enumerate() {
+    for (i, texture) in textures.iter().enumerate() {
         encoder.copy_texture_to_buffer(
             texture.as_image_copy(),
             wgpu::TexelCopyBufferInfo {
@@ -88,7 +106,50 @@ fn read_targets(world: &World) -> Option<Vec<u8>> {
     rx.recv().unwrap().unwrap();
     let data = slice.get_mapped_range().unwrap().to_vec();
     staging.unmap();
-    Some(data)
+    data
+}
+
+fn current_history(world: &World) -> &Texture {
+    let atlas = world.resource::<StrandShadingResources>();
+    atlas.shadow_history_texture_resources[atlas.history_index()]
+        .as_ref()
+        .unwrap()
+}
+
+fn history_words(app: &App) -> Vec<u32> {
+    let world = app.sub_app(RenderApp).world();
+    let texture = current_history(world);
+    let bytes = readback(world, &[texture]);
+    bytes[..texture.width() as usize * 4]
+        .chunks_exact(4)
+        .map(|w| u32::from_le_bytes(w.try_into().unwrap()))
+        .collect()
+}
+
+fn check_history(app: &mut App) {
+    // Replace the previous frame with valid full occlusion, then repeat
+    // with an expired stamp. Only the first sample may influence the filter.
+    let stamp = history_words(app).into_iter().max().unwrap() & 0xffff_0000;
+    assert_ne!(stamp, 0);
+    for valid in [true, false] {
+        let world = app.sub_app(RenderApp).world();
+        let texture = current_history(world);
+        let zeros = vec![stamp; texture.width() as usize];
+        world.resource::<RenderQueue>().write_texture(
+            texture.as_image_copy(),
+            bytemuck::cast_slice(&zeros),
+            wgpu::TexelCopyBufferLayout::default(),
+            texture.size(),
+        );
+        app.update();
+        let visibility = history_words(app)
+            .into_iter()
+            .map(|w| w & 0xffff)
+            .max()
+            .unwrap();
+        // History weight is 0.88, so a valid zero bounds the new sample by 0.12.
+        assert_eq!(visibility <= 7865, valid, "maximum visibility {visibility}");
+    }
 }
 
 #[test]
@@ -201,10 +262,29 @@ fn one_contribution_per_segment_per_pixel() {
         ))
         .id();
 
+    let second = world
+        .spawn((
+            Transform::default(),
+            StrandList {
+                vertices: SECOND
+                    .map(|p| Vec3::new(p.x / half - 1.0, 1.0 - p.y / half, -1.0) * p.z)
+                    .to_vec(),
+                strands: vec![vec![0, 1]],
+            },
+            StrandMaterial {
+                min_radius_pixels: RADIUS,
+                max_radius_pixels: RADIUS,
+                absorption_color: Vec4::splat(SECOND_ALPHA),
+                ..default()
+            },
+        ))
+        .id();
+
     // Change the opacity so a stale target cannot pass after a backend switch.
     for (backend, alpha_byte) in [
         (FineBinningBackend::SegmentScatter, 128u8),
         (FineBinningBackend::PageCsr, 64u8),
+        (FineBinningBackend::SegmentScatter, 96u8),
     ] {
         let opacity = f32::from(alpha_byte) / 255.0;
         app.world_mut()
@@ -222,11 +302,29 @@ fn one_contribution_per_segment_per_pixel() {
             app.update();
             if let Some(data) = read_targets(app.sub_app(RenderApp).world())
                 && data[((3 * SIDE + 3) * 4 + 3) as usize].abs_diff(alpha_byte) <= 1
+                && data[((56 * SIDE + 52) * 4 + 3) as usize].abs_diff(192) <= 1
                 && data[((6 * SIDE + 3) * 4 + 3) as usize] == 0
             {
                 break data;
             }
         };
+        let render = app.sub_app(RenderApp).world();
+        let atlas = render.resource::<StrandShadingResources>();
+        let texture = atlas.output_texture_resource.as_ref().unwrap();
+        assert_eq!(
+            texture.size(),
+            wgpu::Extent3d {
+                width: 20,
+                height: 1,
+                depth_or_array_layers: 1
+            }
+        );
+        for history in &atlas.shadow_history_texture_resources {
+            let history = history.as_ref().unwrap();
+            assert_eq!(history.size(), texture.size());
+            assert_eq!(history.format(), wgpu::TextureFormat::R32Uint);
+        }
+
         let (rgba, z) = data.split_at(data.len() / 2);
         for y in 0..SIDE {
             for x in 0..SIDE {
@@ -243,6 +341,32 @@ fn one_contribution_per_segment_per_pixel() {
                     "{backend:?} ({x},{y}) depth {actual_z} expected {depth}"
                 );
             }
+        }
+
+        check_history(&mut app);
+
+        // An empty dispatch must leave no previous-frame work.
+        for entity in [hair, second] {
+            app.world_mut()
+                .get_mut::<Transform>(entity)
+                .unwrap()
+                .translation
+                .x = 1000.0;
+        }
+        for _ in 0..3 {
+            app.update();
+        }
+        let empty = read_targets(app.sub_app(RenderApp).world()).unwrap();
+        assert!(
+            empty.iter().all(|&b| b == 0),
+            "stale output for {backend:?}"
+        );
+        for entity in [hair, second] {
+            app.world_mut()
+                .get_mut::<Transform>(entity)
+                .unwrap()
+                .translation
+                .x = 0.0;
         }
     }
 }

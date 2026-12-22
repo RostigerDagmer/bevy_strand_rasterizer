@@ -2,7 +2,7 @@ import bevy_render::view::View;
 
 import bevy_pbr::render::mesh_view_types as types;
 // #import strand_software_rasterizer::shaders::spline::{ intersect_catmull_rom_spline_3d, closest_point };
-import strand_software_rasterizer::shaders::common::{ DOM_GAMMA, is_valid_ptr, find_clip_bounds, world_to_screen, world_to_screen_aabbnorm, world_to_screen_raw, screen_to_world_raw, screen_to_world, calculate_froxel_index, normalize_depth01, };
+import strand_software_rasterizer::shaders::common::{ shading_atlas_coord, DOM_GAMMA, is_valid_ptr, find_clip_bounds, world_to_screen, world_to_screen_aabbnorm, world_to_screen_raw, screen_to_world_raw, screen_to_world, calculate_froxel_index, normalize_depth01, };
 import strand_software_rasterizer::shaders::types::{
     Aabb,
     DevicePtr,
@@ -99,7 +99,7 @@ struct FineSegRefBuffer {
 @if(!SHADOWS)
 @group(constants::RASTER_GROUP) @binding(constants::SHADING_BUFFER) var shading_buffer: texture_2d_array<f32>;
 @if(!SHADOWS)
-@group(constants::RASTER_GROUP) @binding(constants::SHADOW_HISTORY_TEXTURE) var shadow_history_texture: texture_2d_array<f32>;
+@group(constants::RASTER_GROUP) @binding(constants::SHADOW_HISTORY_TEXTURE) var shadow_history_texture: texture_2d_array<u32>;
 @group(constants::RASTER_GROUP) @binding(constants::VIEW_UNIFORM) var<uniform> view: View;
 @group(constants::RASTER_GROUP) @binding(constants::LIGHT_UNIFORM) var<uniform> lights: types::Lights;
 @group(constants::RASTER_GROUP) @binding(constants::FRUSTUM_TABLE) var<storage, read> frustum_table: array<FrustumDesc>;
@@ -210,9 +210,6 @@ fn get_material_by_index_unchecked(material_id: u32, material_idx: u32) -> Stran
     return materials[material_ptr.slab].mats[material_base + material_idx];
 }
 
-fn shading_atlas_coord(linear_idx: u32, dims: vec2<u32>) -> vec2<i32> {
-    return vec2<i32>(i32(linear_idx % dims.x), i32(linear_idx / dims.x));
-}
 
 fn strand_radius_pixels(material: StrandMaterial, depth_key: f32) -> f32 {
     let min_radius = max(material.min_radius_pixels, 1e-4);
@@ -551,8 +548,6 @@ fn rasterize_strands(
     var z0 = -1.0;
     for (var work_idx = work_base; work_idx < work_end; work_idx = work_idx + 1u) {
         let work_item = raster_work_queue.items[work_idx];
-        let valid_work_item = work_item.frustum_id == active_frustum_id
-            && work_item.screen_tile_id == run.screen_tile_id;
         let ref_end = min(work_item.seg_ref_base + work_item.seg_ref_count, arrayLength(&fine_seg_refs.refs));
 
         for (var batch_base = work_item.seg_ref_base; batch_base < ref_end; batch_base = batch_base + SHADOW_SEGMENT_BATCH_SIZE) {
@@ -560,7 +555,7 @@ fn rasterize_strands(
             if batch_lane < SHADOW_SEGMENT_BATCH_SIZE {
                 shadow_batch_valid[batch_lane] = 0u;
                 let ref_idx = batch_base + batch_lane;
-                if valid_work_item && ref_idx < ref_end {
+                if ref_idx < ref_end {
                     let seg_ref = fine_seg_refs.refs[ref_idx];
                     let inst_id = seg_ref.inst_id;
                     let instance = strand_instances[inst_id];
@@ -639,15 +634,13 @@ fn rasterize_strands(
 
     for (var work_idx = work_base; work_idx < work_end; work_idx = work_idx + 1u) {
             let work_item = raster_work_queue.items[work_idx];
-            let valid_work_item = work_item.frustum_id == active_frustum_id
-                && work_item.screen_tile_id == run.screen_tile_id;
             let ref_end = min(work_item.seg_ref_base + work_item.seg_ref_count, arrayLength(&fine_seg_refs.refs));
             for (var batch_base = work_item.seg_ref_base; batch_base < ref_end; batch_base = batch_base + SHADOW_SEGMENT_BATCH_SIZE) {
                 let batch_lane = local_id.x;
                 if batch_lane < SHADOW_SEGMENT_BATCH_SIZE {
                     shadow_batch_valid[batch_lane] = 0u;
                     let ref_idx = batch_base + batch_lane;
-                    if valid_work_item && ref_idx < ref_end {
+                    if ref_idx < ref_end {
                         let seg_ref = fine_seg_refs.refs[ref_idx];
                         let inst_id = seg_ref.inst_id;
                         let instance = strand_instances[inst_id];
@@ -931,7 +924,6 @@ fn rasterize_strands(
     let tile_pixel_count = active_config.froxel_size_x * active_config.froxel_size_y;
     let work_base = run.work_base;
     let work_end = min(work_base + run.work_count, arrayLength(&raster_work_queue.items));
-    let shading_dims = textureDimensions(shading_buffer, 0);
 
     let pixel_slot = local_id.x / COLOR_SEGMENT_WORKERS;
     let segment_worker = local_id.x % COLOR_SEGMENT_WORKERS;
@@ -971,9 +963,9 @@ fn rasterize_strands(
                         let mat = get_material_by_index_unchecked(instance.material_id, fine_seg_ref_material_idx(seg_ref));
                         let min_radius = max(mat.min_radius_pixels, 1e-4);
                         let max_radius = max(mat.max_radius_pixels, min_radius);
-                        let shading_capacity = shading_dims.x * shading_dims.y;
-                        let shade_idx0 = seg_ref.seg_id;
-                        let shade_idx1 = min(shade_idx0 + 1u, shading_capacity - 1u);
+                        let atlas_idx = instance.shading_base + seg_ref.seg_id;
+                        let start_coord = shading_atlas_coord(atlas_idx, MAX_TEXTURE_EXT);
+                        let end_coord = shading_atlas_coord(atlas_idx + 1u, MAX_TEXTURE_EXT);
                         color_batch_valid[batch_lane] = 1u;
                         color_batch_p0_xy[batch_lane] = p0_screen.xy;
                         let ab = p1_screen.xy - p0_screen.xy;
@@ -984,24 +976,10 @@ fn rasterize_strands(
                         color_batch_radius[batch_lane] = vec2<f32>(min_radius, max_radius);
                         color_batch_min_xy[batch_lane] = min(p0_screen.xy, p1_screen.xy) - vec2<f32>(max_radius);
                         color_batch_max_xy[batch_lane] = max(p0_screen.xy, p1_screen.xy) + vec2<f32>(max_radius);
-                        color_batch_shaded0[batch_lane] = textureLoad(
-                            shading_buffer,
-                            shading_atlas_coord(shade_idx0, shading_dims),
-                            i32(inst_id),
-                            0,
-                        );
-                        color_batch_shaded1[batch_lane] = textureLoad(
-                            shading_buffer,
-                            shading_atlas_coord(shade_idx1, shading_dims),
-                            i32(inst_id),
-                            0,
-                        );
-                        color_batch_shadow_visibility[batch_lane] = textureLoad(
-                            shadow_history_texture,
-                            shading_atlas_coord(shade_idx0, shading_dims),
-                            i32(inst_id),
-                            0,
-                        ).x;
+                        color_batch_shaded0[batch_lane] = textureLoad(shading_buffer, start_coord.xy, start_coord.z, 0);
+                        color_batch_shaded1[batch_lane] = textureLoad(shading_buffer, end_coord.xy, end_coord.z, 0);
+                        let history = textureLoad(shadow_history_texture, start_coord.xy, start_coord.z, 0).x;
+                        color_batch_shadow_visibility[batch_lane] = unpack2x16unorm(history).x;
                     }
                 }
             }

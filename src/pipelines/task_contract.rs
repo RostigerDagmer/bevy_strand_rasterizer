@@ -90,13 +90,19 @@ const _: () = assert!(std::mem::size_of::<ProjectedSegment>() == 12);
 pub struct RasterWorkItem {
     pub seg_ref_base: u32,
     pub seg_ref_count: u32,
-    pub frustum_id: u32,
-    pub screen_tile_id: u32,
-    pub depth_key: u32,
-    pub load_score: u32,
-    pub page_idx: u32,
+}
+
+const _: () = assert!(std::mem::size_of::<RasterWorkItem>() == 8);
+
+/// Scratch view of the raster work queue, matching TileOwner in strand_prepass.
+#[repr(C)]
+pub struct TileOwner {
+    pub task_idx: u32,
+    pub table_idx: u32,
     pub cell_idx: u32,
 }
+
+const _: () = assert!(size_of::<TileOwner>() == 12);
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]

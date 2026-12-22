@@ -131,6 +131,7 @@ pub struct StrandPrepassPipeline {
 
 #[derive(Default)]
 pub struct SegmentScatterPipelines {
+    pub clear: Option<CachedComputePipelineId>,
     pub count: Option<CachedComputePipelineId>,
     pub prefix: Option<CachedComputePipelineId>,
     pub fill: Option<CachedComputePipelineId>,
@@ -845,7 +846,7 @@ pub fn run_prepass(
     let clear_span = diagnostics.time_span(encoder, "strand_prepass/clear");
     encoder.clear_buffer(coarse_depth_lut, 0, None);
     encoder.clear_buffer(coarse_count_page_table, 0, None);
-    encoder.clear_buffer(coarse_count_pages, 0, None);
+    encoder.clear_buffer(coarse_count_pages, 0, Some(4)); // allocation tail only
     encoder.clear_buffer(active_fine_tile_queue, 0, Some(8));
     encoder.clear_buffer(active_fine_tile_flags, 0, None);
     encoder.clear_buffer(active_fine_tile_block_counts, 0, None);
@@ -913,6 +914,10 @@ pub fn run_prepass(
     };
     let Some(binning_pipeline_id) = pipeline.segment_scatter.count else {
         warn!("Binning queue pipeline id not ready yet");
+        return;
+    };
+    let Some(clear_fine_pages_pipeline_id) = pipeline.segment_scatter.clear else {
+        warn!("Clear fine pages pipeline id not ready yet");
         return;
     };
     let Some(prefix_fine_pages_pipeline_id) = pipeline.segment_scatter.prefix else {
@@ -1024,6 +1029,12 @@ pub fn run_prepass(
     };
     let Some(binning_pipeline) = pipeline_cache.get_compute_pipeline(binning_pipeline_id) else {
         warn!("Binning queue pipeline not found");
+        return;
+    };
+    let Some(clear_fine_pages_pipeline) =
+        pipeline_cache.get_compute_pipeline(clear_fine_pages_pipeline_id)
+    else {
+        warn!("Clear fine pages pipeline not found");
         return;
     };
     let Some(prefix_fine_pages_pipeline) =
@@ -1256,6 +1267,10 @@ pub fn run_prepass(
     );
     match fine_binning_backend {
         FineBinningBackend::SegmentScatter => {
+            pass.set_pipeline(clear_fine_pages_pipeline);
+            let span = diagnostics.time_span(&mut pass, "strand_prepass/clear_fine_pages");
+            pass.dispatch_workgroups_indirect(prefix_indirect_args, 0);
+            span.end(&mut pass);
             pass.set_pipeline(binning_pipeline);
             pass.set_immediates(0, bytemuck::bytes_of(&fine_indirect_pushconstants));
             let span = diagnostics.time_span(&mut pass, "strand_prepass/binning");
@@ -1427,6 +1442,7 @@ pub fn update_strand_prepass_pipeline(
     let allocate_coarse_count_pages_shader = shader_loader.load(prepass_shader_path.clone());
     let finalize_prefix_dispatch_shader = shader_loader.load(prepass_shader_path.clone());
     let binning_shader = shader_loader.load(prepass_shader_path.clone());
+    let clear_fine_pages_shader = shader_loader.load(prepass_shader_path.clone());
     let prefix_fine_pages_shader = shader_loader.load(prepass_shader_path.clone());
     let prefix_page_candidates_shader = shader_loader.load(prepass_shader_path.clone());
     let scatter_page_candidates_shader = shader_loader.load(prepass_shader_path.clone());
@@ -1560,6 +1576,16 @@ pub fn update_strand_prepass_pipeline(
         &allocator,
         &dims,
         "binning_queue_pass",
+        false,
+    ) else {
+        return;
+    };
+    let Some(clear_fine_pages_pipeline_id) = queue_prepass_pipeline(
+        &pipeline_cache,
+        clear_fine_pages_shader,
+        &allocator,
+        &dims,
+        "clear_fine_pages",
         false,
     ) else {
         return;
@@ -1698,6 +1724,7 @@ pub fn update_strand_prepass_pipeline(
         Some(allocate_coarse_count_pages_pipeline_id);
     pipeline_res.finalize_prefix_dispatch_pipeline = Some(finalize_prefix_dispatch_pipeline_id);
     pipeline_res.segment_scatter.count = Some(binning_pipeline_id);
+    pipeline_res.segment_scatter.clear = Some(clear_fine_pages_pipeline_id);
     pipeline_res.segment_scatter.prefix = Some(prefix_fine_pages_pipeline_id);
     pipeline_res.page_csr.prefix_candidates = Some(prefix_page_candidates_pipeline_id);
     pipeline_res.page_csr.scatter_candidates = Some(scatter_page_candidates_pipeline_id);
