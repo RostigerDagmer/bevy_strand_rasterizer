@@ -76,6 +76,17 @@ pub struct StochasticCullSettings {
     pub shadow_keep_probability: f32,
 }
 
+/// GPU page requests stay enabled in both modes. Use feedback alone when
+/// CPU bounds don't describe the current strand pose.
+#[derive(Clone, Copy, Debug, Default, Resource, Reflect, ExtractResource, PartialEq, Eq)]
+#[extract_app(bevy::render::RenderApp)]
+pub enum StrandShadowResidency {
+    /// Add conservative same-frame page requests if the bounds fit the budget.
+    #[default]
+    BoundsAndFeedback,
+    FeedbackOnly,
+}
+
 /// Enables GPU workload counters for profiling the strand prepass.
 ///
 /// The counters add atomics to the binning pass and are therefore disabled by default.

@@ -61,12 +61,15 @@ pub struct ShadowCasterBounds {
 }
 
 impl ShadowStampTarget {
-    /// Union in DOM texels. Project each groom before unioning so a rotated light
-    /// doesn't inflate the bounds of the entire scene. Only live DOM texels cast.
-    pub fn dom_bounds(&self, clip_from_world: Mat4, casters: &[ShadowCasterBounds]) -> Rect {
+    /// Project each groom before unioning. Allocation uses the individual
+    /// rectangles while stampback needs a single bounding rectangle.
+    pub fn dom_rects(
+        &self,
+        clip_from_world: Mat4,
+        casters: &[ShadowCasterBounds],
+    ) -> impl Iterator<Item = Rect> {
         let size = self.dom_size.as_vec2();
-        let mut bounds = Rect::EMPTY;
-        for caster in casters {
+        casters.iter().filter_map(move |caster| {
             let ndc = clip_from_world.transform_point3(caster.center);
             let center = (ndc.truncate() * Vec2::new(0.5, -0.5) + 0.5) * size;
             let axes = Mat3::from_mat4(clip_from_world) * caster.half_axes;
@@ -75,11 +78,13 @@ impl ShadowStampTarget {
             let half = extent.truncate() * 0.5 * size + (caster.radius_px + 1.0);
             let groom = Rect::from_center_half_size(center, half)
                 .intersect(Rect::from_corners(Vec2::ZERO, size));
-            if !groom.is_empty() {
-                bounds = bounds.union(groom);
-            }
-        }
-        bounds
+            (!groom.is_empty()).then_some(groom)
+        })
+    }
+
+    pub fn dom_bounds(&self, clip_from_world: Mat4, casters: &[ShadowCasterBounds]) -> Rect {
+        self.dom_rects(clip_from_world, casters)
+            .fold(Rect::EMPTY, |bounds, rect| bounds.union(rect))
     }
 
     /// Directional cascades share a light basis. Map destination pixel edges to
@@ -396,8 +401,8 @@ pub fn update_strand_shadow_pipeline(
     else {
         return;
     };
-    let opacity_storage_count = opacity_storage_binding.texture_count;
-    let depth_storage_count = depth_storage_binding.texture_count;
+    let opacity_storage_count = opacity_storage_binding.binding_count;
+    let depth_storage_count = depth_storage_binding.binding_count;
     if pipeline.shadow_pipeline.is_some()
         && pipeline.allocator_epoch == current_state
         && pipeline.workgroup_size == workgroup_size

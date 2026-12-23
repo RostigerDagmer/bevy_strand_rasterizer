@@ -23,10 +23,12 @@ use bevy::{
 };
 use bevy_vsms::{
     allocator::VirtualSurfaceRuntime,
+    api::{ResidencyRequest, VirtualPageKey},
     prelude::{
         VirtualSurfaceConfigBuilder, VirtualSurfaceKind, VirtualSurfaceMap,
         VirtualSurfaceResidencyMode,
     },
+    residency::VirtualSurfaceRequestQueue,
 };
 use bytemuck::{Pod, Zeroable};
 use std::collections::HashSet;
@@ -186,11 +188,14 @@ impl Plugin for StrandRasterizerPlugin {
             ExtractResourcePlugin::<StochasticCullSettings>::default(),
             ExtractResourcePlugin::<PrepassTelemetrySettings>::default(),
             ExtractResourcePlugin::<FineBinningBackend>::default(),
+            ExtractResourcePlugin::<StrandShadowResidency>::default(),
         ));
         app.init_resource::<TileDebugSettings>();
         app.init_resource::<StochasticCullSettings>();
         app.init_resource::<PrepassTelemetrySettings>();
         app.init_resource::<FineBinningBackend>();
+        app.register_type::<StrandShadowResidency>();
+        app.init_resource::<StrandShadowResidency>();
         app.init_resource::<StrandAssetResources>();
         app.init_asset::<StrandCacheAsset>();
         app.init_asset_loader::<StrandCacheAssetLoader>();
@@ -227,9 +232,10 @@ impl Plugin for StrandRasterizerPlugin {
         render_app.add_systems(
             Render,
             (
-                sync_vsms_dom_configs,
+                sync_vsms_dom_configs.before(bevy_vsms::lifecycle::reconcile_virtual_surfaces),
                 use_deep_opacity_maps,
-                use_prepass_buffers,
+                use_prepass_buffers.after(bevy_vsms::request::collect_virtual_surface_gpu_requests),
+                request_shadow_bounds,
                 update_material_buffer,
             )
                 .chain()
@@ -1773,6 +1779,86 @@ fn bind_vsms_dom_targets(
     ));
 }
 
+const DOM_MAX_TILES: u32 = MAX_TEXTURE_EXTENT / DOM_PAGE_XY;
+const _: () = assert!(DOM_MAX_TILES <= u32::BITS);
+
+fn dom_grid(cfg: &FroxelConfig) -> UVec2 {
+    let side = |n: u32| n.saturating_mul(2).clamp(DOM_PAGE_XY, MAX_TEXTURE_EXTENT);
+    UVec2::new(side(cfg.screen_width), side(cfg.screen_height))
+}
+
+/// Union individual projected boxes in page space. The space between distant
+/// grooms costs no pages. Never truncate a large box to a biased subset.
+fn request_shadow_bounds(
+    mode: Res<StrandShadowResidency>,
+    shadows: Res<StrandShadowResources>,
+    raster: Res<StrandRasterizerResources>,
+    lights: Query<(&ExtractedDirectionalLight, &FroxelConfig)>,
+    surfaces: Res<VirtualSurfaceMap>,
+    mut requests: ResMut<VirtualSurfaceRequestQueue>,
+) {
+    if *mode == StrandShadowResidency::FeedbackOnly {
+        return;
+    }
+    for target in &shadows.stamp_targets {
+        let Ok((light, cfg)) = lights.get(target.light_entity) else {
+            continue;
+        };
+        let Some(&(opacity, depth)) = shadows.dom_vsms_proxies.get(&target.light_entity) else {
+            continue;
+        };
+        let (Some(&opacity), Some(&depth)) = (
+            surfaces.entity_to_surface.get(&opacity),
+            surfaces.entity_to_surface.get(&depth),
+        ) else {
+            continue;
+        };
+
+        let grid = dom_grid(cfg).map(|side| side.div_ceil(DOM_PAGE_XY));
+        let budget = dom_resident_page_budget(grid.x * grid.y);
+        let mut pages = [0u32; DOM_MAX_TILES as usize];
+        for (camera, cascades) in &light.cascades {
+            if !raster.frustum_ids.contains_key(camera) {
+                continue;
+            }
+            let Some(cascade) = cascades.get(target.cascade_index as usize) else {
+                continue;
+            };
+            for rect in target.dom_rects(cascade.clip_from_world, &shadows.casters) {
+                let min = (rect.min / DOM_PAGE_XY as f32).floor().as_uvec2().min(grid);
+                let max = (rect.max / DOM_PAGE_XY as f32).ceil().as_uvec2().min(grid);
+                if min.x >= max.x {
+                    continue;
+                }
+                let mask = (u32::MAX << min.x) & (u32::MAX >> (32 - max.x));
+                for row in &mut pages[min.y as usize..max.y as usize] {
+                    *row |= mask;
+                }
+            }
+        }
+        if pages.iter().map(|row| row.count_ones()).sum::<u32>() > budget {
+            continue;
+        }
+        for (y, mut bits) in pages.into_iter().enumerate() {
+            while bits != 0 {
+                let tile = UVec3::new(bits.trailing_zeros(), y as u32, 0);
+                bits &= bits - 1;
+                for surface_id in [opacity, depth] {
+                    requests.push(ResidencyRequest {
+                        key: VirtualPageKey {
+                            surface_id,
+                            layer: 0,
+                            mip: 0,
+                            tile,
+                        },
+                        priority: 2.0,
+                    });
+                }
+            }
+        }
+    }
+}
+
 fn sync_vsms_dom_configs(
     mut commands: Commands,
     lights: Query<(Entity, &FroxelConfig), With<ExtractedDirectionalLight>>,
@@ -1797,15 +1883,10 @@ fn sync_vsms_dom_configs(
     }
 
     for (entity, cfg) in light_entities {
-        const DOM_VIRTUAL_SCALE: u32 = 2;
-        let virtual_w = cfg
-            .screen_width
-            .saturating_mul(DOM_VIRTUAL_SCALE)
-            .clamp(DOM_PAGE_XY, 8192);
-        let virtual_h = cfg
-            .screen_height
-            .saturating_mul(DOM_VIRTUAL_SCALE)
-            .clamp(DOM_PAGE_XY, 8192);
+        let UVec2 {
+            x: virtual_w,
+            y: virtual_h,
+        } = dom_grid(&cfg);
         let depth_tile_count = virtual_w
             .div_ceil(DOM_PAGE_XY)
             .saturating_mul(virtual_h.div_ceil(DOM_PAGE_XY))

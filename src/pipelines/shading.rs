@@ -253,8 +253,8 @@ pub fn update_strand_shading_pipeline(
     else {
         return;
     };
-    let opacity_sample_count = opacity_pool_binding.texture_count;
-    let depth_sample_count = depth_pool_binding.texture_count;
+    let opacity_sample_count = opacity_pool_binding.binding_count;
+    let depth_sample_count = depth_pool_binding.binding_count;
     if pipeline.shading_pipeline.is_some()
         && pipeline.allocator_epoch == current_state
         && pipeline.opacity_sample_count == opacity_sample_count

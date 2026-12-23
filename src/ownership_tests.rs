@@ -392,7 +392,10 @@ fn strand_and_opaque_shadows_cross_cascade_split() {
         render::{render_asset::RenderAssets, texture::GpuImage},
     };
 
+    use bevy_vsms::prelude::{VirtualSurfaceGpuRequestStats, VirtualSurfaceResidencyStats};
+
     let mut app = headless_app();
+    app.insert_resource(StrandShadowResidency::FeedbackOnly);
     let world = app.world_mut();
     world.insert_resource(DirectionalLightShadowMap { size: 1024 });
     world.insert_resource(TileDebugSettings {
@@ -477,7 +480,31 @@ fn strand_and_opaque_shadows_cross_cascade_split() {
         },
     ));
 
-    for _ in 0..20 {
+    // A windowless producer can outrun the GPU by dozens of frames. Pace
+    // this test until feedback alone has populated both pools.
+    let start = Instant::now();
+    loop {
+        assert!(
+            start.elapsed() < Duration::from_secs(30),
+            "no GPU page requests"
+        );
+        app.update();
+        let render = app.sub_app(RenderApp).world();
+        render
+            .resource::<RenderDevice>()
+            .poll(wgpu::PollType::wait_indefinitely())
+            .unwrap();
+        let feedback = render.resource::<VirtualSurfaceGpuRequestStats>();
+        if feedback.decoded_requests > 0 {
+            assert_eq!(
+                render.resource::<VirtualSurfaceResidencyStats>().requested,
+                feedback.decoded_requests
+            );
+            assert!(feedback.in_flight > 0);
+            break;
+        }
+    }
+    for _ in 0..5 {
         app.update();
     }
     let render = app.sub_app(RenderApp).world();
@@ -501,4 +528,15 @@ fn strand_and_opaque_shadows_cross_cascade_split() {
             "strand at row {y}: {strand} vs {opaque}"
         );
     }
+
+    // Switching back to the default must add CPU requests without replacing
+    // the GPU transport.
+    app.insert_resource(StrandShadowResidency::BoundsAndFeedback);
+    app.update();
+    let render = app.sub_app(RenderApp).world();
+    let feedback = render.resource::<VirtualSurfaceGpuRequestStats>();
+    assert!(feedback.in_flight > 0);
+    assert!(
+        render.resource::<VirtualSurfaceResidencyStats>().requested > feedback.decoded_requests
+    );
 }

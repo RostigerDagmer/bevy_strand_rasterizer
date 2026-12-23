@@ -18,7 +18,8 @@ pub mod prelude {
         },
         plugin::{BIND_MAP, LABEL_MAP, StrandRasterizerPlugin},
         resources::{
-            FineBinningBackend, PrepassTelemetrySettings, StochasticCullSettings, TileDebugSettings,
+            FineBinningBackend, PrepassTelemetrySettings, StochasticCullSettings,
+            StrandShadowResidency, TileDebugSettings,
         },
         strand_cache::{StrandCacheAsset, StrandCacheAssetLoader},
     };
