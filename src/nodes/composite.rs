@@ -1,5 +1,4 @@
 use bevy::{
-    core_pipeline::prepass::ViewPrepassTextures,
     ecs::world::World,
     log::*,
     prelude::Entity,
@@ -37,7 +36,7 @@ pub fn composition_pass(world: &World, view: ViewQuery<Entity>, mut render_conte
         return;
     };
 
-    let Some(depth_target) = world.get::<ViewPrepassTextures>(view_entity) else {
+    let Some(scene_depth_texture) = super::scene_depth(world, view_entity) else {
         warn!("View entity {:?} does not have a DepthTarget", view_entity);
         return;
     };
@@ -67,11 +66,6 @@ pub fn composition_pass(world: &World, view: ViewQuery<Entity>, mut render_conte
     // Get the input texture (result of main pass)
     // let input_texture = view_target.get_color_attachment().view; // <- this one is multisampled
     let input_texture = view_target.main_texture_view();
-    debug!("Depth target {:?}", depth_target.depth_only_view());
-    let scene_depth_texture = depth_target
-        .depth_only_view()
-        .expect("Depth prepass enabled");
-
     let bind_group = render_context.render_device().create_bind_group(
         "composition_bind_group",
         &composition_pipeline.layout,

@@ -4,8 +4,8 @@ use bevy::{
     render::{
         render_resource::{
             BindGroupLayout, BindGroupLayoutDescriptor, BindGroupLayoutEntry, BindingType,
-            BlendState, BufferBindingType, CachedRenderPipelineId, ColorTargetState, ColorWrites,
-            FilterMode, FragmentState, MultisampleState, PipelineCache, PrimitiveState,
+            BufferBindingType, CachedRenderPipelineId, ColorTargetState, ColorWrites, FilterMode,
+            FragmentState, MultisampleState, PipelineCache, PrimitiveState,
             RenderPipelineDescriptor, Sampler, SamplerBindingType, SamplerDescriptor, ShaderStages,
             ShaderType, TextureFormat, TextureSampleType, TextureViewDimension,
         },
@@ -73,7 +73,7 @@ impl FromWorld for CompositionPipeline {
                     binding: 4,
                     visibility: ShaderStages::FRAGMENT,
                     ty: BindingType::Texture {
-                        sample_type: TextureSampleType::Float { filterable: true }, // Or Uint/Sint if format is different, but sampling rgba8unorm as float is fine
+                        sample_type: TextureSampleType::Float { filterable: false },
                         view_dimension: TextureViewDimension::D2,
                         multisampled: false,
                     },
@@ -120,7 +120,7 @@ impl FromWorld for CompositionPipeline {
                     // IMPORTANT: This format must match the ViewTarget format
                     // Usually HDR first, then tonemapped. Let's assume HDR for now.
                     format: TextureFormat::Rgba16Float, // UnormSrgb,
-                    blend: Some(BlendState::ALPHA_BLENDING), // Use alpha blending
+                    blend: None, // Fragment already composites against scene color.
                     write_mask: ColorWrites::ALL,
                 })],
             }),

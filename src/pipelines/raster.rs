@@ -202,6 +202,16 @@ impl StrandRasterizerPipeline {
                     count: None,
                 },
                 BindGroupLayoutEntry {
+                    binding: layouts::rasterizer::SCENE_DEPTH,
+                    visibility: ShaderStages::COMPUTE,
+                    ty: BindingType::Texture {
+                        sample_type: TextureSampleType::Depth,
+                        view_dimension: TextureViewDimension::D2,
+                        multisampled: true,
+                    },
+                    count: None,
+                },
+                BindGroupLayoutEntry {
                     binding: layouts::rasterizer::SHADOW_HISTORY_TEXTURE,
                     visibility: ShaderStages::COMPUTE,
                     ty: BindingType::Texture {
@@ -383,6 +393,7 @@ pub fn create_strand_raster_bind_group(
     resources: &StrandRasterizerResources,
     shading_resources: &StrandShadingResources,
     prepass_resources: &StrandPrepassResources,
+    scene_depth: &TextureView,
     view_buffer: &BindingResource,
     light_buffer: &BindingResource,
     view_offsets: &ViewUniformOffset,
@@ -466,6 +477,10 @@ pub fn create_strand_raster_bind_group(
                 BindGroupEntry {
                     binding: layouts::rasterizer::SHADING_BUFFER,
                     resource: BindingResource::TextureView(shading_texture),
+                },
+                BindGroupEntry {
+                    binding: layouts::rasterizer::SCENE_DEPTH,
+                    resource: BindingResource::TextureView(scene_depth),
                 },
                 BindGroupEntry {
                     binding: layouts::rasterizer::SHADOW_HISTORY_TEXTURE,

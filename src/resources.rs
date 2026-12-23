@@ -50,6 +50,7 @@ impl Default for ComputeInvocationDims {
 }
 
 #[derive(Clone, Copy, Debug, Resource, Reflect, ExtractResource)]
+#[reflect(Resource, Default)]
 #[extract_app(bevy::render::RenderApp)]
 pub struct TileDebugSettings {
     pub enabled: bool,
@@ -68,6 +69,7 @@ impl Default for TileDebugSettings {
 }
 
 #[derive(Clone, Copy, Debug, Resource, Reflect, ExtractResource)]
+#[reflect(Resource, Default)]
 #[extract_app(bevy::render::RenderApp)]
 pub struct StochasticCullSettings {
     pub enabled: bool,
@@ -79,6 +81,7 @@ pub struct StochasticCullSettings {
 /// GPU page requests stay enabled in both modes. Use feedback alone when
 /// CPU bounds don't describe the current strand pose.
 #[derive(Clone, Copy, Debug, Default, Resource, Reflect, ExtractResource, PartialEq, Eq)]
+#[reflect(Resource, Default)]
 #[extract_app(bevy::render::RenderApp)]
 pub enum StrandShadowResidency {
     /// Add conservative same-frame page requests if the bounds fit the budget.
@@ -91,6 +94,7 @@ pub enum StrandShadowResidency {
 ///
 /// The counters add atomics to the binning pass and are therefore disabled by default.
 #[derive(Clone, Copy, Debug, Default, Resource, Reflect, ExtractResource)]
+#[reflect(Resource, Default)]
 #[extract_app(bevy::render::RenderApp)]
 pub struct PrepassTelemetrySettings {
     pub enabled: bool,
@@ -98,6 +102,7 @@ pub struct PrepassTelemetrySettings {
 
 /// Selects the implementation used to construct fine-cell segment-reference ranges.
 #[derive(Clone, Copy, Debug, Default, Resource, Reflect, ExtractResource, PartialEq, Eq)]
+#[reflect(Resource, Default)]
 #[extract_app(bevy::render::RenderApp)]
 pub enum FineBinningBackend {
     /// Segment-owned count/prefix/fill traversal retained as the A/B reference.

@@ -59,6 +59,7 @@ impl From<&GlobalTransform> for StrandInstanceTransform {
 }
 
 #[derive(Component, ExtractComponent, ShaderType, Reflect, Copy, Clone, Pod, Zeroable)]
+#[reflect(Component, Default)]
 #[extract_app(bevy::render::RenderApp)]
 #[repr(C)]
 pub struct StrandMaterial {
@@ -91,7 +92,8 @@ impl Default for StrandMaterial {
     }
 }
 
-#[derive(Component, ExtractComponent, Copy, Clone, Pod, Zeroable, Debug)]
+#[derive(Component, ExtractComponent, Reflect, Copy, Clone, Pod, Zeroable, Debug)]
+#[reflect(Component, Default)]
 #[extract_app(bevy::render::RenderApp)]
 #[repr(C)]
 pub struct FroxelConfig {
@@ -135,7 +137,8 @@ pub struct FroxelCapacity {
     pub packed_capacity_bytes: u64,
 }
 
-#[derive(Component, Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Component, Reflect, Clone, Copy, Debug, Eq, PartialEq)]
+#[reflect(Component)]
 pub enum TieFroxelsToView {
     /// Raster at exactly the view resolution (AA handled analytically).
     Native,

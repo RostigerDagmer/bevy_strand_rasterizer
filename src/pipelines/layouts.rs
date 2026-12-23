@@ -190,6 +190,7 @@ pub mod rasterizer {
     pub const SHADOW_DOM_SURFACE_IDS: u32 = 33;
     pub const RASTER_TILE_RUN_QUEUE: u32 = 34;
     pub const SHADOW_HISTORY_TEXTURE: u32 = 35;
+    pub const SCENE_DEPTH: u32 = 36;
 
     pub const VSMS_POOL_PAGE_TABLE_BINDING: u32 = 0;
     pub const VSMS_POOL_TEXTURE_BINDING: u32 = 1;
@@ -268,6 +269,7 @@ pub mod rasterizer {
             ShaderDefVal::UInt("SHADOW_DOM_SURFACE_IDS".into(), SHADOW_DOM_SURFACE_IDS),
             ShaderDefVal::UInt("RASTER_TILE_RUN_QUEUE".into(), RASTER_TILE_RUN_QUEUE),
             ShaderDefVal::UInt("SHADOW_HISTORY_TEXTURE".into(), SHADOW_HISTORY_TEXTURE),
+            ShaderDefVal::UInt("SCENE_DEPTH".into(), SCENE_DEPTH),
             ShaderDefVal::UInt(
                 "VSMS_POOL_PAGE_TABLE_BINDING".into(),
                 VSMS_POOL_PAGE_TABLE_BINDING,

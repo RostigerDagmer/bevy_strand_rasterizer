@@ -97,6 +97,8 @@ struct FineSegRefBuffer {
 @if(!SHADOWS)
 @group(constants::RASTER_GROUP) @binding(constants::OUTPUT_DEPTH) var depth_target: texture_storage_2d<r32float, write>;
 @if(!SHADOWS)
+@group(constants::RASTER_GROUP) @binding(constants::SCENE_DEPTH) var scene_depth: texture_depth_multisampled_2d;
+@if(!SHADOWS)
 @group(constants::RASTER_GROUP) @binding(constants::SHADING_BUFFER) var shading_buffer: texture_2d_array<f32>;
 @if(!SHADOWS)
 @group(constants::RASTER_GROUP) @binding(constants::SHADOW_HISTORY_TEXTURE) var shadow_history_texture: texture_2d_array<u32>;
@@ -943,7 +945,21 @@ fn rasterize_strands(
     let pixel_center = vec2<f32>(pixel_u) + vec2<f32>(0.5, 0.5);
 
     var final_color = vec4<f32>(0.0, 0.0, 0.0, 0.0);
-    var g_min_depth: f32 = 0.0;
+    // A front strand must not let other, hidden strands contribute to
+    // this pixel. Test before blending and before opacity early termination.
+    // Reverse Z: keep a fragment if it can pass at least one MSAA sample.
+    // Scaled targets cover multiple scene pixels, so defer their depth test
+    // to the full-resolution composite.
+    var opaque_z = 0.0;
+    if pixel_active && segment_worker == 0u && all(camera_viewport.zw == view.viewport.zw) {
+        let scene_pixel = pixel_coord_int + vec2<i32>(view.viewport.xy);
+        opaque_z = textureLoad(scene_depth, scene_pixel, 0);
+        for (var sample = 1u; sample < textureNumSamples(scene_depth); sample++) {
+            opaque_z = min(opaque_z, textureLoad(scene_depth, scene_pixel, sample));
+        }
+    }
+    opaque_z = subgroupShuffle(opaque_z, subgroup_local_id - segment_worker);
+    var nearest_depth: f32 = 0.0;
     var pixel_done = select(1u, 0u, pixel_active);
 
     for (var work_idx = work_base; work_idx < work_end; work_idx = work_idx + 1u) {
@@ -1010,7 +1026,7 @@ fn rasterize_strands(
                             let r = mix(min_radius, max(radius.y, min_radius), clamp(normalize_depth01(p_frag_z), 0.0, 1.0));
                             let delta = pixel_center - p_frag_xy;
                             let d2 = dot(delta, delta);
-                            if d2 < r * r {
+                            if d2 < r * r && p_frag_z >= opaque_z {
                                 let coverage = clamp(1.0 - sqrt(d2) / r, 0.0, 1.0);
                                 let clip_w = color_batch_clip_w[batch_i];
                                 let t_world = perspective_correct_line_t(t, clip_w.x, clip_w.y);
@@ -1045,7 +1061,7 @@ fn rasterize_strands(
                 if segment_worker == 0u && pixel_done == 0u {
                     let batch_color = blend_over_premult(pair_color, second_pair_color);
                     final_color = blend_over_premult(final_color, batch_color);
-                    g_min_depth = max(g_min_depth, max(pair_depth, second_pair_depth));
+                    nearest_depth = max(nearest_depth, max(pair_depth, second_pair_depth));
                 }
             }
             // The loader lanes overwrite the shared batch on the next
@@ -1068,7 +1084,7 @@ fn rasterize_strands(
             output_color = vec4<f32>(output_color.rgb / output_color.a, output_color.a);
         }
         textureStore(render_target, pixel_coord_int, output_color);
-        textureStore(depth_target, pixel_coord_int, vec4<f32>(g_min_depth, 0.0, 0.0, 0.0));
+        textureStore(depth_target, pixel_coord_int, vec4<f32>(nearest_depth, 0.0, 0.0, 0.0));
     }
 }
 

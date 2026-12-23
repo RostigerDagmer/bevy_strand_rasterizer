@@ -11,24 +11,25 @@ import bevy_render::view::View;
 
 @fragment
 fn fragment(in: FullscreenVertexOutput) -> @location(0) vec4<f32> {
-    // Sample the main scene texture
-    let scene_color = textureSample(scene_texture, texture_sampler, in.uv);
-    let icoord  = in.uv * view.viewport.zw; // integer coordinates
-    let scene_depth = textureLoad(scene_depth, vec2<i32>(icoord), 0);
-    let strand_depth = textureSample(strand_depth, texture_sampler, in.uv).x;
-
-    // let min_depth = max(strand_depth, scene_depth);
-    // return vec4<f32>(min_depth, min_depth, min_depth, 1.0);
-
-    if (scene_depth > strand_depth) {
-        // early out if there's nothing to blend
-        return scene_color;
+    let pixel = vec2<i32>(in.position.xy);
+    let scene = textureLoad(scene_texture, pixel, 0);
+    let uv = (in.position.xy - view.viewport.xy) / view.viewport.zw;
+    if any(uv < vec2<f32>(0.0)) || any(uv >= vec2<f32>(1.0)) {
+        return scene;
     }
 
-    let strand_color = textureSample(strand_texture, texture_sampler, in.uv);
-
-    let blended_color = mix(scene_color.rgb, strand_color.rgb, strand_color.a);
-    let final_alpha = scene_color.a; // Keep original scene alpha or blend if needed
-
-    return vec4<f32>(blended_color, final_alpha);
+    let strand = textureSampleLevel(strand_texture, texture_sampler, uv, 0.0);
+    if strand.a == 0.0 {
+        return scene;
+    }
+    // Never interpolate reverse-Z with cleared cells at a strand silhouette.
+    let texel = vec2<i32>(uv * vec2<f32>(textureDimensions(strand_depth)));
+    let z = textureLoad(strand_depth, texel, 0).x;
+    let samples = textureNumSamples(scene_depth);
+    var visible = 0u;
+    for (var sample = 0u; sample < samples; sample++) {
+        visible += u32(z >= textureLoad(scene_depth, pixel, sample));
+    }
+    let alpha = strand.a * (f32(visible) / f32(samples));
+    return vec4<f32>(mix(scene.rgb, strand.rgb, alpha), scene.a);
 }

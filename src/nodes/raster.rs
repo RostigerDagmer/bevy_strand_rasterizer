@@ -100,6 +100,10 @@ pub fn strand_rasterizer_pass(
         return;
     };
 
+    let Some(scene_depth) = super::scene_depth(world, view_entity) else {
+        return;
+    };
+
     // Raster bind group
     let Ok((raster_bind_group, raster_group_offsets)) = create_strand_raster_bind_group(
         render_device,
@@ -107,6 +111,7 @@ pub fn strand_rasterizer_pass(
         &raster_resources,
         &shading_resources,
         &prepass_resources,
+        scene_depth,
         &view_binding,
         &light_binding,
         &view_uniform_offset,

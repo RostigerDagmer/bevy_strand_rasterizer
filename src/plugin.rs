@@ -1,6 +1,6 @@
 use bevy::{
     core_pipeline::{
-        core_3d::main_opaque_pass_3d,
+        core_3d::{main_opaque_pass_3d, prepare_core_3d_depth_textures},
         prepass::ViewPrepassTextures,
         schedule::{Core3d, Core3dSystems},
         tonemapping::tonemapping,
@@ -190,11 +190,18 @@ impl Plugin for StrandRasterizerPlugin {
             ExtractResourcePlugin::<FineBinningBackend>::default(),
             ExtractResourcePlugin::<StrandShadowResidency>::default(),
         ));
+        app.register_type::<FroxelConfig>()
+            .register_type::<TieFroxelsToView>()
+            .register_type::<StrandMaterial>()
+            .register_type::<TileDebugSettings>()
+            .register_type::<StochasticCullSettings>()
+            .register_type::<PrepassTelemetrySettings>()
+            .register_type::<FineBinningBackend>()
+            .register_type::<StrandShadowResidency>();
         app.init_resource::<TileDebugSettings>();
         app.init_resource::<StochasticCullSettings>();
         app.init_resource::<PrepassTelemetrySettings>();
         app.init_resource::<FineBinningBackend>();
-        app.register_type::<StrandShadowResidency>();
         app.init_resource::<StrandShadowResidency>();
         app.init_resource::<StrandAssetResources>();
         app.init_asset::<StrandCacheAsset>();
@@ -227,7 +234,11 @@ impl Plugin for StrandRasterizerPlugin {
         render_app.init_resource::<StrandShadowPipeline>();
         render_app.add_systems(
             Render,
-            prepare_strand_frame.in_set(RenderSystems::PrepareResources),
+            (
+                enable_strand_depth_sampling.before(prepare_core_3d_depth_textures),
+                prepare_strand_frame,
+            )
+                .in_set(RenderSystems::PrepareResources),
         );
         render_app.add_systems(
             Render,
@@ -265,7 +276,6 @@ impl Plugin for StrandRasterizerPlugin {
                     (
                         nodes::shadows::strand_shadow_rasterizer_pass,
                         nodes::shading::strand_shading_pass,
-                        nodes::raster::strand_rasterizer_pass,
                     )
                         .chain()
                         .run_if(strand_outputs_ready),
@@ -274,6 +284,9 @@ impl Plugin for StrandRasterizerPlugin {
                     .before(main_opaque_pass_3d)
                     .in_set(Core3dSystems::MainPass),
                 (
+                    // Shadow stampback must precede opaque shading. Camera strands
+                    // need the depth written by that shading, including cutouts.
+                    nodes::raster::strand_rasterizer_pass,
                     nodes::composite::composition_pass,
                     nodes::debug::tile_debug_pass,
                 )
@@ -1653,6 +1666,18 @@ fn strand_outputs_ready(
         && [shading.shading_pipeline, rasterizer.rasterize_pipeline]
             .into_iter()
             .all(|id| id.and_then(|id| cache.get_compute_pipeline(id)).is_some())
+}
+
+// Request a sampleable main depth attachment on strand views only. The
+// prepass is still useful for conservative tile rejection, but materials
+// can opt out of it and still write depth in the opaque pass.
+fn enable_strand_depth_sampling(mut cameras: Query<&mut Camera3d, With<FroxelConfig>>) {
+    for mut camera in &mut cameras {
+        let usage = wgpu::TextureUsages::from(camera.depth_texture_usages);
+        if !usage.contains(wgpu::TextureUsages::TEXTURE_BINDING) {
+            camera.depth_texture_usages = (usage | wgpu::TextureUsages::TEXTURE_BINDING).into();
+        }
+    }
 }
 
 // Prepare only once all five virtual allocations of at least one instance

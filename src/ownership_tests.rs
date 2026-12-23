@@ -7,11 +7,12 @@ use crate::{
 use bevy::{
     camera::{Hdr, RenderTarget},
     core_pipeline::prepass::DepthPrepass,
+    pbr::{ExtendedMaterial, MaterialExtension, MaterialPlugin},
     prelude::*,
     render::{
         RenderApp, RenderPlugin,
         pipelined_rendering::PipelinedRenderingPlugin,
-        render_resource::Texture,
+        render_resource::{AsBindGroup, Texture},
         renderer::{RenderDevice, RenderQueue},
         settings::{RenderCreation, WgpuFeatures, WgpuSettings},
     },
@@ -20,6 +21,21 @@ use bevy::{
 };
 use std::time::{Duration, Instant};
 
+// Like Callisto, this material writes main-pass depth but skips the prepass.
+#[derive(Asset, AsBindGroup, Reflect, Debug, Clone, Default)]
+struct ForwardOnly {
+    #[uniform(100)]
+    unused: u32,
+}
+
+impl MaterialExtension for ForwardOnly {
+    fn enable_prepass() -> bool {
+        false
+    }
+}
+
+type ForwardMaterial = ExtendedMaterial<StandardMaterial, ForwardOnly>;
+const FORWARD_Z: f32 = 0.96;
 const SIDE: u32 = 64;
 const RADIUS: f32 = 1.25;
 const NEAR: f32 = 0.1;
@@ -56,8 +72,16 @@ fn reference(pixel: Vec2, opacity: f32) -> (f32, f32) {
         let t = delta.dot(ab) / ab.length_squared().max(1e-20);
         let distance = (delta - t * ab).length();
         if (0.0..=1.0).contains(&t) && distance < RADIUS {
+            let z = (NEAR / a.z).lerp(NEAR / b.z, t);
+            if (pixel.x < 9.0 && pixel.y < 9.0 && z < NEAR / 0.7)
+                || ((44.0..52.0).contains(&pixel.x)
+                    && (36.0..44.0).contains(&pixel.y)
+                    && z < NEAR / FORWARD_Z)
+            {
+                continue;
+            }
             alpha += (1.0 - alpha) * opacity * (1.0 - distance / RADIUS);
-            depth = depth.max((NEAR / a.z).lerp(NEAR / b.z, t));
+            depth = depth.max(z);
         }
     }
     (alpha, depth)
@@ -182,6 +206,7 @@ fn headless_app() -> App {
             .disable::<bevy::audio::AudioPlugin>()
             .disable::<PipelinedRenderingPlugin>(),
     )
+    .add_plugins(MaterialPlugin::<ForwardMaterial>::default())
     .add_plugins(StrandRasterizerPlugin)
     .insert_resource(StochasticCullSettings {
         enabled: false,
@@ -234,8 +259,7 @@ fn one_contribution_per_segment_per_pixel() {
     ));
     let half = SIDE as f32 * 0.5;
     // Cover tile (0, 0) with a little overdraw for the MSAA samples.
-    // These are pre-composite targets. A partially occluded reference
-    // survives in full, while an entirely occluded one must be absent.
+    // Even when a line survives tile rejection, clip its hidden pixels.
     let z = 0.7;
     let size = 10.0 * z / half;
     let center = (1.0 - 4.0 / half) * z;
@@ -249,6 +273,20 @@ fn one_contribution_per_segment_per_pixel() {
         Mesh3d(mesh),
         MeshMaterial3d(material),
         Transform::from_xyz(-center, center, -z),
+    ));
+    // Two strands cross at (47.5, 39.5). The vertical one is in front
+    // of this rectangle there, and the horizontal one is behind it.
+    let width = 8.0 * FORWARD_Z / half;
+    let mesh = world
+        .resource_mut::<Assets<Mesh>>()
+        .add(Rectangle::new(width, width));
+    let material = world
+        .resource_mut::<Assets<ForwardMaterial>>()
+        .add(ForwardMaterial::default());
+    world.spawn((
+        Mesh3d(mesh),
+        MeshMaterial3d(material),
+        Transform::from_xyz(16.0 * FORWARD_Z / half, -8.0 * FORWARD_Z / half, -FORWARD_Z),
     ));
     let vertices = LINES
         .into_iter()
@@ -313,8 +351,9 @@ fn one_contribution_per_segment_per_pixel() {
             );
             app.update();
             if let Some(data) = read_targets(app.sub_app(RenderApp).world())
-                && data[((3 * SIDE + 3) * 4 + 3) as usize].abs_diff(alpha_byte) <= 1
+                && data[((3 * SIDE + 2) * 4 + 3) as usize].abs_diff(alpha_byte) <= 1
                 && data[((56 * SIDE + 52) * 4 + 3) as usize].abs_diff(192) <= 1
+                && data[((39 * SIDE + 45) * 4 + 3) as usize] == 0
                 && data[((6 * SIDE + 3) * 4 + 3) as usize] == 0
             {
                 break data;
